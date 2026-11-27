@@ -28,8 +28,11 @@
 
 1. 브라우저에 [Tampermonkey](https://www.tampermonkey.net/) 를 설치합니다.
    - Chrome: `chrome://extensions` → Tampermonkey → 세부정보 → **사용자 스크립트 허용** 을 켜야 합니다.
-2. `apple-music-lyrics-plus.user.js` 를 Tampermonkey 에 추가합니다.
-   - 로컬에서 설치하려면 이 폴더에서 아래를 실행한 뒤 브라우저로 `http://127.0.0.1:8765/apple-music-lyrics-plus.user.js` 를 엽니다.
+2. 아래 주소를 열면 Tampermonkey 설치 화면이 뜹니다. 설치 후에는 GitHub 의 새 버전으로 자동 업데이트됩니다.
+
+   **[apple-music-lyrics-plus.user.js 설치](https://raw.githubusercontent.com/maxkss/apple-music-extension/main/apple-music-lyrics-plus.user.js)**
+
+   - 수정 중인 로컬 파일로 설치하려면 이 폴더에서 아래를 실행한 뒤 브라우저로 `http://127.0.0.1:8765/apple-music-lyrics-plus.user.js` 를 엽니다.
      ```bash
      python3 -m http.server 8765 --bind 127.0.0.1
      ```
