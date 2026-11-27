@@ -1,17 +1,17 @@
 // ==UserScript==
 // @name         Apple Music Lyrics Plus
 // @namespace    https://music.apple.com/
-// @version      0.5.3
+// @version      0.5.4
 // @description  Apple Music 웹 가사를 보기 좋게: '발음을 크게', 블러 없애기, 한글 발음이 없는 곡에 로마자 발음 대체 + 한글 변환
 // @match        https://music.apple.com/*
 // @match        https://beta.music.apple.com/*
 // @run-at       document-start
 // @grant        none
 // @sandbox      raw
-// @homepageURL  https://github.com/maxkss/apple-music-extension
-// @supportURL   https://github.com/maxkss/apple-music-extension/issues
-// @updateURL    https://raw.githubusercontent.com/maxkss/apple-music-extension/main/apple-music-lyrics-plus.user.js
-// @downloadURL  https://raw.githubusercontent.com/maxkss/apple-music-extension/main/apple-music-lyrics-plus.user.js
+// @homepageURL  https://github.com/chiro0318/apple-music-extension
+// @supportURL   https://github.com/chiro0318/apple-music-extension/issues
+// @updateURL    https://raw.githubusercontent.com/chiro0318/apple-music-extension/main/apple-music-lyrics-plus.user.js
+// @downloadURL  https://raw.githubusercontent.com/chiro0318/apple-music-extension/main/apple-music-lyrics-plus.user.js
 // ==/UserScript==
 
 /*
@@ -47,7 +47,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '0.5.3';
+  const VERSION = '0.5.4';
   const TAG = '[AM Lyrics+]';
 
   // 가사 줄(amp-lyrics-display-synced-line)을 자기 shadow root 안에 렌더링하는 컴포넌트들
@@ -61,7 +61,7 @@
   const log = (...args) => console.info(TAG, ...args);
 
   // 실행 여부 표시. DOM 은 격리된 컨텍스트와도 공유되므로 페이지 쪽에서 상태를 확인할 수 있다.
-  //   <html data-amlp-loaded="0.5.3 started | musickit | no-musickit">
+  //   <html data-amlp-loaded="0.5.4 started | musickit | no-musickit">
   //   no-musickit 이 계속되면 페이지가 아닌 격리된 컨텍스트에서 실행 중이라는 뜻 (MusicKit 이 안 보임)
   const markLoaded = (status) => {
     try {
