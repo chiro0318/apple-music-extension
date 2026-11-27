@@ -17,6 +17,12 @@
 
 - **한글 발음이 없는 곡에 발음 채우기** — Apple 이 한글 발음을 주지 않는 곡도 로마자 발음은 있는 경우가 많습니다.
   로마자를 받아와 한글로 변환해 보여주고, 가사 맨 아래 ✨ "자동으로 생성된 발음" 배지 밑에 "로마자에서 자동 변환됨" 을 표시합니다.
+- **발음이 아예 없는 일본어 곡에 발음 만들기** — 한글도 로마자도 없는 곡(예: Official髭男dism 'Pretender')은
+  형태소 분석기(MeCab 방식, UniDic 2.1.2 사전)로 가사의 읽기를 구해 로마자·한글 발음을 만듭니다.
+  배지 밑에 "형태소 분석으로 자동 생성됨" 을 표시합니다.
+  - 사전(약 25MB)은 이런 곡을 처음 열 때 GitHub 에서 한 번 받아 브라우저(IndexedDB)에 저장합니다. 첫 곡은 받는 동안 발음 없이 보이다가 준비되면 다시 그려집니다.
+  - 사람이 만든 로마자와 비교하면 줄 단위로 약 92% 가 일치합니다. 문맥에 따라 읽는 법이 달라지는 한자(何, 側 등)나 가수가 정한 특수한 읽기는 틀릴 수 있습니다.
+  - 끄려면 콘솔에서 `amLyricsPlus.setAutoPronunciation(false)`.
 - **한국어식 띄어쓰기** — 발음 데이터의 띄어쓰기대로 그립니다 (`에가오 데` → `에가오데`, `메디 아` → `메디아`).
   로마자에서 변환한 발음은 조사·어미를 앞 단어에 붙입니다.
 - **떨어진 받침 합치기** — Apple 자동 생성 한글 발음의 `잇쓔ㄴ노` 같은 오류를 `잇쓘노` 로 고칩니다.
@@ -43,11 +49,15 @@
 ```
 apple-music-lyrics-plus.user.js   유저스크립트 (배포 파일)
 src/romaji-to-hangul.js           로마자 → 한글 변환기 (원본)
-scripts/build.mjs                 변환기를 유저스크립트 안에 복사
+src/mecab-lite.js                 형태소 분석기 + 가사 로마자 생성기 (원본)
+dict/unidic-lite-2.1.2.amld.gz    분석기 사전 묶음 (scripts/build-dict.mjs 로 생성, 라이선스는 dict/LICENSE-unidic.txt)
+scripts/build.mjs                 src/ 모듈들을 유저스크립트 안에 복사
+scripts/build-dict.mjs            unidic-lite 사전 → 사전 묶음
 scripts/test-romaji.mjs           변환기 회귀 테스트 (기대값은 Apple 자동 생성 한글 발음)
+scripts/test-mecab-lite.mjs       로마자 생성기 회귀 테스트
 ```
 
-변환기는 `src/romaji-to-hangul.js` 를 고친 뒤 빌드해서 유저스크립트에 반영합니다. 유저스크립트 안의 복사본은 직접 고치지 않습니다.
+`src/` 의 모듈을 고친 뒤 빌드해서 유저스크립트에 반영합니다. 유저스크립트 안의 복사본은 직접 고치지 않습니다.
 
 ```bash
 node scripts/build.mjs
@@ -55,6 +65,22 @@ node scripts/build.mjs
 
 ```bash
 node scripts/test-romaji.mjs
+```
+
+```bash
+node scripts/test-mecab-lite.mjs
+```
+
+사전 묶음은 [unidic-lite](https://pypi.org/project/unidic-lite/) 패키지의 `dicdir` 로 만듭니다.
+분석에 쓰는 데이터는 그대로 두고 표시에 필요한 자질(품사, 활용형, 발음형, 가나형)만 남겨 원본(약 260MB)을 25MB 로 줄입니다.
+사전을 바꾸면 유저스크립트의 `DICT_FILE` 도 새 파일 이름으로 바꿔야 브라우저에 저장된 예전 사전 대신 새 사전을 받습니다.
+
+```bash
+pip download unidic-lite==1.0.8 --no-deps --no-binary :all: -d /tmp/unidic-lite && tar xzf /tmp/unidic-lite/unidic-lite-1.0.8.tar.gz -C /tmp/unidic-lite
+```
+
+```bash
+node scripts/build-dict.mjs /tmp/unidic-lite/unidic-lite-1.0.8/unidic_lite/dicdir
 ```
 
 ### 디버깅
@@ -69,6 +95,8 @@ amLyricsPlus.setBig(true)
 amLyricsPlus.setPronHangul(false)   // 로마자로
 amLyricsPlus.setNoBlur(true)
 amLyricsPlus.convert('kitto')       // → 킷또
+amLyricsPlus.setAutoPronunciation(false)   // 발음 자동 생성 끄기
+await amLyricsPlus.romanize('今日は東京へ行く')  // → kyou wa toukyou e iku (사전을 받아 둔 뒤)
 ```
 
 스크립트가 실행 중이면 `<html data-amlp-loaded="버전 musickit">` 이 붙습니다.
@@ -79,5 +107,8 @@ amLyricsPlus.convert('kitto')       // → 킷또
 - **가사 데이터**: Apple 가사 컴포넌트(`amp-lyrics`)는 `MusicKit.getInstance().api.music()` 으로
   `/v1/catalog/{국가}/songs/{id}/syllable-lyrics?l[script]=ko-Hang` 을 요청합니다.
   이 함수를 감싸서 응답 TTML 을 고칩니다. 한글 발음이 없으면 `l[script]=ko-Latn` 으로 로마자를 받아와 끼워 넣습니다.
+  로마자도 없으면 원문 줄을 형태소 분석해 같은 형식의 로마자 TTML 을 만들어 끼워 넣습니다 (단어 타이밍은 원문 그대로).
+- **사전 받기**: Apple Music 의 CSP 가 외부 주소로의 `fetch` 를 막으므로 `GM_xmlhttpRequest` 로 받습니다
+  (`@grant GM_xmlhttpRequest`, `@connect raw.githubusercontent.com`).
 - **화면**: 가사 줄은 `amp-lyrics-display-time-synced` 의 shadow root 안에 그려지므로 그곳에 스타일을 넣습니다.
 - **메뉴**: `amp-contextual-menu-button.lyrics-translation-button` 의 `config.items` 에 항목을 덧붙입니다.
