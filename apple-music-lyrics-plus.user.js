@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         Apple Music Lyrics Plus
 // @namespace    https://music.apple.com/
-// @version      0.6.1
+// @version      0.6.3
 // @description  Apple Music 웹 가사를 보기 좋게: '발음을 크게', 블러 없애기, 한글 발음이 없는 곡에 로마자 발음 대체 + 한글 변환, 발음이 아예 없는 일본어 곡은 형태소 분석으로 자동 생성
 // @match        https://music.apple.com/*
 // @match        https://beta.music.apple.com/*
 // @run-at       document-start
+// @noframes
 // @grant        GM.xmlHttpRequest
 // @grant        GM_xmlhttpRequest
 // @connect      raw.githubusercontent.com
@@ -21,7 +22,7 @@
  * Apple Music 웹 가사 DOM 구조 (musickit-components, Stencil 웹 컴포넌트)
  *
  *  amp-lyrics                                (light DOM, Svelte 앱이 생성)
- *   └ #shadow → amp-lyrics-display-time-synced (싱크 가사) | amp-lyrics-display-static (발음 없음)
+ *   └ #shadow → amp-lyrics-display-time-synced (싱크 가사) | amp-lyrics-display-static (전체 가사)
  *       └ #shadow                                ← Apple 이 줄 스타일을 넣는 곳, 우리 스타일도 여기에
  *           amp-lyrics-display-synced-line       ← 가사 한 줄 (자체 shadow DOM 없음)
  *             ruby.display-synced-line
@@ -1041,8 +1042,28 @@ amp-lyrics-display-synced-line {
 }
 `;
 
+  const STATIC_CSS = `
+[data-amlp-reading]::after {
+  content: attr(data-amlp-reading);
+  display: block;
+  font-size: .82em;
+  font-weight: 500;
+  opacity: .85;
+}
+.amlp-static-mode {
+  display: block;
+  margin-block: .5em 1em;
+  padding: .5em .8em;
+  color: inherit;
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: .5em;
+  font: inherit;
+  cursor: pointer;
+}
+`;
   const currentCss = () =>
-    SPACING_CSS + (state.big ? BIG_PRONUNCIATION_CSS : '') + (state.noBlur ? NO_BLUR_CSS : '');
+    SPACING_CSS + STATIC_CSS + (state.big ? BIG_PRONUNCIATION_CSS : '') + (state.noBlur ? NO_BLUR_CSS : '');
 
   /** 가사 줄 하나의 단어 group 에 발음 띄어쓰기 표시를 붙인다. */
   function markLine(lineEl) {
@@ -1068,6 +1089,50 @@ amp-lyrics-display-synced-line {
 
   function markLines(root) {
     for (const el of root.querySelectorAll('amp-lyrics-display-synced-line')) markLine(el);
+  }
+
+  // The song-detail sheet renders plain vocalist text inside each static line.
+  // Keep Apple's text nodes intact so Stencil can update or reuse the same line.
+  const staticReadings = new WeakMap();
+  function updateStaticLyrics(root) {
+    if (root.host.localName !== 'amp-lyrics-display-static') return;
+    const lines = [...root.querySelectorAll('.static-line')];
+    const vocals = lines.map(line => line.firstElementChild).filter(Boolean);
+    let button = root.querySelector('.amlp-static-mode');
+    if (!state.autoPron || !vocals.some(el => KANA_RE.test(el.textContent))) {
+      button?.remove();
+      for (const el of root.querySelectorAll('[data-amlp-reading]')) el.removeAttribute('data-amlp-reading');
+      return;
+    }
+    if (!root.host.getClientRects().length) return;
+    if (!tokenizer) {
+      if (!tokenizerLoading && Date.now() - tokenizerFailedAt >= DICT_RETRY_MS) {
+        loadTokenizer().then(scan).catch(() => {});
+      }
+      return;
+    }
+    if (!button) {
+      button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'amlp-static-mode';
+      button.addEventListener('click', () => setPronHangul(!state.pronHangul));
+      lines[0].before(button);
+    }
+    const label = t(state.pronHangul ? 'toRomaji' : 'toHangul');
+    if (button.textContent !== label) button.textContent = label;
+    for (const el of vocals) {
+      const original = el.textContent;
+      let reading = staticReadings.get(el);
+      if (reading?.original !== original) {
+        const { pieces, readable } = MecabLite.romanizeLine(tokenizer, [original]);
+        const romaji = readable ? pieces[0] : '';
+        reading = { original, romaji, hangul: RomajiToHangul.convert(romaji, { koreanSpacing: true }) };
+        staticReadings.set(el, reading);
+      }
+      const value = state.pronHangul ? reading.hangul : reading.romaji;
+      if (!value) el.removeAttribute('data-amlp-reading');
+      else if (el.dataset.amlpReading !== value) el.dataset.amlpReading = value;
+    }
   }
 
   /** 가사 컨테이너 shadow root 의 변화를 지켜보다가 띄어쓰기 표시를 다시 붙인다. */
@@ -1191,6 +1256,7 @@ amp-lyrics-display-synced-line {
         ensureStyle(sr);
         observeContainer(sr);
         markLines(sr);
+        updateStaticLyrics(sr);
         updateFooters(sr);
       }
       walk(sr);
@@ -1243,10 +1309,25 @@ amp-lyrics-display-synced-line {
   };
   const firstTransliteration = (doc) => doc.getElementsByTagName('transliteration')[0] || null;
 
+  // Apple 발음이 없는 TTML 은 본문에 줄 키가 없을 수 있다. 두 문서를 따로
+  // 파싱해도 같은 키를 부여하고, 이미 있는 키(뒷줄의 키 포함)는 보존한다.
+  function ensureLyricLineKeys(doc) {
+    const body = doc.getElementsByTagNameNS(TTML_NS, 'body')[0];
+    const lines = body ? [...body.getElementsByTagNameNS(TTML_NS, 'p')] : [];
+    const used = new Set(lines.map((p) => p.getAttributeNS(ITUNES_NS, 'key')).filter(Boolean));
+    let next = 1;
+    for (const p of lines) {
+      if (p.getAttributeNS(ITUNES_NS, 'key')) continue;
+      while (used.has('L' + next)) next++;
+      p.setAttributeNS(ITUNES_NS, 'itunes:key', 'L' + next++);
+    }
+    return lines;
+  }
+
   function lineTextByKey(doc) {
     const map = new Map();
     for (const p of doc.getElementsByTagName('p')) {
-      const key = p.getAttribute('itunes:key');
+      const key = p.getAttributeNS(ITUNES_NS, 'key');
       if (key) map.set(key, p.textContent || '');
     }
     return map;
@@ -1303,6 +1384,7 @@ amp-lyrics-display-synced-line {
 
     const imported = doc.importNode(srcList, true);
     const tl = firstTransliteration(imported);
+    if (generated) ensureLyricLineKeys(doc);
     if (toHangul) convertTransliteration(tl, lineTextByKey(doc));
     tl.setAttribute(SOURCE_ATTR, (generated ? 'auto-' : '') + (toHangul ? 'romaji-hangul' : 'romaji'));
     // 한글로 바꾼 건 기계 변환이므로 자동 생성 표시 (Apple 이 ✨ 배지를 띄운다).
@@ -1483,9 +1565,8 @@ amp-lyrics-display-synced-line {
     );
     const tl = firstTransliteration(out);
     let readable = false;
-    for (const p of doc.getElementsByTagNameNS(TTML_NS, 'p')) {
-      const key = p.getAttribute('itunes:key');
-      if (!key) continue;
+    for (const p of ensureLyricLineKeys(doc)) {
+      const key = p.getAttributeNS(ITUNES_NS, 'key');
       const text = out.createElementNS(ITUNES_NS, 'text');
       text.setAttribute('for', key);
       for (const child of [...p.childNodes]) text.appendChild(out.importNode(child, true));
@@ -1524,8 +1605,8 @@ amp-lyrics-display-synced-line {
    */
   function autoTransliteration(catalogId, ttml) {
     const info = songInfo.get(catalogId) || {};
-    if (info.autoTtml !== undefined) return info.autoTtml;
     if (!state.autoPron || !KANA_RE.test(ttml)) return null;
+    if (info.autoSource === ttml) return info.autoTtml;
     if (!tokenizer) {
       loadTokenizer()
         .then(() => {
@@ -1538,11 +1619,11 @@ amp-lyrics-display-synced-line {
     try {
       const started = performance.now();
       generated = generateTransliteration(ttml, tokenizer);
-      log(`song ${catalogId}: pronunciation generated (${Math.round(performance.now() - started)}ms)`);
+      if (generated) log(`song ${catalogId}: pronunciation generated (${Math.round(performance.now() - started)}ms)`);
     } catch (e) {
       warn('pronunciation generation failed', e);
     }
-    songInfo.set(catalogId, { ...(songInfo.get(catalogId) || {}), autoTtml: generated });
+    songInfo.set(catalogId, { ...(songInfo.get(catalogId) || {}), autoSource: ttml, autoTtml: generated });
     return generated;
   }
 
@@ -1735,8 +1816,11 @@ amp-lyrics-display-synced-line {
    *    원래 값으로 되돌린다. 되돌릴 때 재생 곡 기준으로 다시 받고, 먼저 시작한 요청 결과는
    *    amp-lyrics 가 "catalogId 가 바뀌었다"며 버린다.
    */
-  function reloadLyrics() {
+  function reloadLyrics({ skipGeneratedStatic = false } = {}) {
     for (const el of document.querySelectorAll(LYRICS_TAG)) {
+      // Static sheets render the new script locally, without fetching the song again.
+      if (skipGeneratedStatic &&
+          el.shadowRoot?.querySelector('amp-lyrics-display-static')?.shadowRoot?.querySelector('.amlp-static-mode')) continue;
       const original = el.catalogId;
       const temp = original ? undefined : currentCatalogId;
       if (!original && !temp) continue;
@@ -1750,7 +1834,8 @@ amp-lyrics-display-synced-line {
   function setPronHangul(value) {
     state.pronHangul = !!value;
     writeBool(KEY_PRON_HANGUL, state.pronHangul);
-    reloadLyrics();
+    scan();
+    reloadLyrics({ skipGeneratedStatic: true });
     refreshMenus();
     log('pronunciation script:', state.pronHangul ? 'Hangul' : 'romaji');
   }
@@ -1913,6 +1998,7 @@ amp-lyrics-display-synced-line {
   function setAutoPronunciation(value) {
     state.autoPron = !!value;
     writeBool(KEY_AUTO_PRON, state.autoPron);
+    scan();
     log('auto pronunciation:', state.autoPron);
   }
 
@@ -1959,9 +2045,37 @@ amp-lyrics-display-synced-line {
 (() => {
   'use strict';
 
+  if (window !== window.top) return;
+
+  // iOS Safari's native link preview retries a failed Apple Music metadata lookup
+  // by navigating the live tab. Omit only its media identifier in this document.
+  const ios = /iPad|iPhone|iPod/.test(navigator.platform) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (ios) {
+    const selector = 'meta[property="apple:content_id"],meta[name="apple:content_id"]';
+    const observeHead = () => {
+      if (!document.head) return false;
+      const clearMediaIdentifier = () => {
+        for (const tag of document.head.querySelectorAll(selector)) {
+          if (tag.getAttribute('property') === 'apple:content_id') tag.removeAttribute('property');
+          if (tag.getAttribute('name') === 'apple:content_id') tag.removeAttribute('name');
+        }
+      };
+      new MutationObserver(clearMediaIdentifier).observe(document.head, {
+        childList: true, subtree: true, attributes: true, attributeFilter: ['name', 'property'],
+      });
+      clearMediaIdentifier();
+      return true;
+    };
+    if (!observeHead()) {
+      const observer = new MutationObserver(() => { if (observeHead()) observer.disconnect(); });
+      observer.observe(document, { childList: true, subtree: true });
+    }
+  }
+
   const DICT_FILE = 'unidic-lite-2.1.2.amld.gz';
   const CONFIG = {
-    version: '0.6.1',
+    version: '0.6.3',
     dictFile: DICT_FILE,
     // manifest.txt(JSON) + base64 조각들 (scripts/build-dict.mjs 가 만든다)
     dictBase: 'https://raw.githubusercontent.com/chiro0318/apple-music-extension/main/dict/unidic-lite-2.1.2/',
