@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Apple Music Lyrics Plus
 // @namespace    https://music.apple.com/
-// @version      0.6.8
+// @version      0.6.9
 // @description  Apple Music 웹 가사를 보기 좋게: '발음을 크게', 블러 없애기, 한글 발음이 없는 곡에 로마자 발음 대체 + 한글 변환, 발음이 아예 없는 일본어 곡은 형태소 분석으로 자동 생성
 // @match        https://music.apple.com/*
 // @match        https://beta.music.apple.com/*
@@ -1068,9 +1068,13 @@ amp-lyrics-display-synced-line {
   // ---------------------------------------------------------------------------
   const PRON_ATTR = 'data-amlp-pron';
   const STATIC_TOP_VAR = '--amlp-static-top';
+  // 끝 여백: 싱크 가사는 마지막 줄 뒤에 '높이 - 2 × 시작 여백' 빈 칸을 두어 작사가 정보까지
+  // 흐림이 없는 위쪽으로 끌어올릴 수 있다. 같은 값을 준다.
+  const STATIC_BOTTOM_VAR = '--amlp-static-bottom';
   const STATIC_CSS = `
 :host(amp-lyrics-display-static) {
   padding-top: var(${STATIC_TOP_VAR}, var(--lyrics-static-padding-top, 18px)) !important;
+  padding-bottom: var(${STATIC_BOTTOM_VAR}, var(--lyrics-static-padding-bottom, 20px)) !important;
   padding-left: 0 !important;
   padding-right: 0 !important;
   overflow-x: hidden !important;
@@ -1201,10 +1205,14 @@ amp-lyrics-display-synced-line {
     const lyricsHost = lyricsHostOf(root);
     const ratio = Number(lyricsHost && lyricsHost.offsetRatio);
     const height = st.getBoundingClientRect().height;
-    const value = ratio > 0 && height > 0 ? `${height * ratio}px` : '';
-    if (st.style.getPropertyValue(STATIC_TOP_VAR) === value) return;
-    if (value) st.style.setProperty(STATIC_TOP_VAR, value);
-    else st.style.removeProperty(STATIC_TOP_VAR);
+    const ok = ratio > 0 && height > 0;
+    const set = (name, value) => {
+      if (st.style.getPropertyValue(name) === value) return;
+      if (value) st.style.setProperty(name, value);
+      else st.style.removeProperty(name);
+    };
+    set(STATIC_TOP_VAR, ok ? `${height * ratio}px` : '');
+    set(STATIC_BOTTOM_VAR, ok ? `${Math.max(0, height - 2 * height * ratio)}px` : '');
   }
 
   /** 싱크 없는 가사의 줄마다 발음을 붙인다. 줄은 원문이 같은 데이터 줄과 순서대로 맞춘다. */
@@ -2344,7 +2352,7 @@ amp-lyrics-display-synced-line {
 
   const DICT_FILE = 'unidic-lite-2.1.2.amld.gz';
   const CONFIG = {
-    version: '0.6.8',
+    version: '0.6.9',
     dictFile: DICT_FILE,
     // manifest.txt(JSON) + base64 조각들 (scripts/build-dict.mjs 가 만든다)
     dictBase: 'https://raw.githubusercontent.com/chiro0318/apple-music-extension/main/dict/unidic-lite-2.1.2/',
