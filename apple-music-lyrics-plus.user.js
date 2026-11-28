@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Apple Music Lyrics Plus
 // @namespace    https://music.apple.com/
-// @version      0.6.7
+// @version      0.6.8
 // @description  Apple Music 웹 가사를 보기 좋게: '발음을 크게', 블러 없애기, 한글 발음이 없는 곡에 로마자 발음 대체 + 한글 변환, 발음이 아예 없는 일본어 곡은 형태소 분석으로 자동 생성
 // @match        https://music.apple.com/*
 // @match        https://beta.music.apple.com/*
@@ -1082,8 +1082,19 @@ amp-lyrics-display-synced-line {
   font-weight: 700 !important;
   line-height: var(--lyrics-line-line-height, 1.1818181818) !important;
 }
-:host(amp-lyrics-display-static)::-webkit-scrollbar {
+/* Safari 는 :host(선택자)::-webkit-scrollbar 를 적용하지 않으므로 Apple 싱크 가사와 같은 :host::-webkit-scrollbar 로.
+   (싱크 가사 컨테이너는 원래 막대를 숨기므로 같이 들어가도 그대로다) */
+:host::-webkit-scrollbar {
   display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+/* 작사가·자동 생성 안내: 싱크 가사에서는 마지막 줄(.line) 안에 있어 줄 여백을 받고 내용 폭만큼만
+   차지한다 (위 구분선 길이도 그 폭). 전체 가사에서는 컨테이너 바로 아래라 같은 여백·폭을 준다. */
+.static-line ~ amp-lyrics-display-footer {
+  margin: var(--lyrics-line-margin-top, 30px) var(--lyrics-line-margin-right, 45px)
+    var(--lyrics-line-margin-bottom, 0) var(--lyrics-line-margin-left, 20px) !important;
+  width: fit-content !important;
 }
 .static-line {
   margin: var(--lyrics-line-margin-top, 30px) var(--lyrics-line-margin-right, 45px)
@@ -1092,6 +1103,16 @@ amp-lyrics-display-synced-line {
 .static-line > .primary-vocalist,
 .static-line > .secondary-vocalist {
   margin-bottom: 0 !important;
+  /* 한국어 화면은 word-break: keep-all 이 물려 띄어쓰기 없는 일본어 줄이 줄바꿈 없이 넘친다.
+     싱크 가사는 단어 묶음 사이에서 줄이 바뀌므로, 원문은 글자 사이에서 바뀌게 한다. */
+  word-break: normal !important;
+  overflow-wrap: anywhere;
+}
+/* 발음(한글)은 띄어쓰기에서만 줄을 바꾸고, 너무 긴 낱말만 쪼갠다 */
+[${PRON_ATTR}]::before,
+[${PRON_ATTR}]::after {
+  word-break: keep-all;
+  overflow-wrap: anywhere;
 }
 /* 번역: 싱크 가사의 번역 줄(.secondary)과 같은 크기·간격 */
 .static-line > .translation {
@@ -2323,7 +2344,7 @@ amp-lyrics-display-synced-line {
 
   const DICT_FILE = 'unidic-lite-2.1.2.amld.gz';
   const CONFIG = {
-    version: '0.6.7',
+    version: '0.6.8',
     dictFile: DICT_FILE,
     // manifest.txt(JSON) + base64 조각들 (scripts/build-dict.mjs 가 만든다)
     dictBase: 'https://raw.githubusercontent.com/chiro0318/apple-music-extension/main/dict/unidic-lite-2.1.2/',
