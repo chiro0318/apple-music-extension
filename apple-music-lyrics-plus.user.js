@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Apple Music Lyrics Plus
 // @namespace    https://music.apple.com/
-// @version      0.6.9
+// @version      0.7.0
 // @description  Apple Music 웹 가사를 보기 좋게: '발음을 크게', 블러 없애기, 한글 발음이 없는 곡에 로마자 발음 대체 + 한글 변환, 발음이 아예 없는 일본어 곡은 형태소 분석으로 자동 생성
 // @match        https://music.apple.com/*
 // @match        https://beta.music.apple.com/*
@@ -119,8 +119,10 @@ function amlpMain(config) {
   const KEY_PRON_HANGUL = 'amlp:romajiToHangul'; // 이름은 예전 그대로 (저장값 호환)
   const KEY_NO_BLUR = 'amlp:noBlur';
   const KEY_AUTO_PRON = 'amlp:autoPronunciation';
+  const KEY_ARCHIVE = 'amlp:archiveLyrics';
 
   const state = {
+    archive: readBool(KEY_ARCHIVE, true), // 재생·표시한 일본어 곡의 가사 데이터를 저장 (변환 규칙 검토용)
     big: readBool(KEY_BIG, false), // 발음을 크게
     pronHangul: readBool(KEY_PRON_HANGUL, true), // 발음 표기: true = 한글, false = 로마자
     noBlur: readBool(KEY_NO_BLUR, false), // 현재 줄이 아닌 가사의 블러 없애기
@@ -1615,14 +1617,19 @@ amp-lyrics-display-synced-line {
   let tokenizerFailedAt = 0;
 
   function idbRequest(mode, fn) {
+    return idbRun(DICT_DB, DICT_STORE, mode, fn);
+  }
+
+  /** IndexedDB 저장소 하나에 한 번 접근한다 (저장소가 없으면 만든다). */
+  function idbRun(dbName, storeName, mode, fn) {
     return new Promise((resolve, reject) => {
-      const open = indexedDB.open(DICT_DB, 1);
-      open.onupgradeneeded = () => open.result.createObjectStore(DICT_STORE);
+      const open = indexedDB.open(dbName, 1);
+      open.onupgradeneeded = () => open.result.createObjectStore(storeName);
       open.onerror = () => reject(open.error);
       open.onsuccess = () => {
         const db = open.result;
-        const tx = db.transaction(DICT_STORE, mode);
-        const req = fn(tx.objectStore(DICT_STORE));
+        const tx = db.transaction(storeName, mode);
+        const req = fn(tx.objectStore(storeName));
         tx.oncomplete = () => {
           db.close();
           resolve(req.result);
@@ -1971,13 +1978,244 @@ amp-lyrics-display-synced-line {
    */
   const lyricsInflight = new Map();
 
+  // ---------------------------------------------------------------------------
+  // 가사 데이터 자동 저장 (변환 규칙 검토용)
+  //   재생한 곡(nowPlayingItemDidChange)과 가사를 연 곡의 가사 데이터를 IndexedDB 'amlp-archive' 에
+  //   곡마다 한 번 저장한다. 일본어(가나가 있는) 가사만. 우리가 고치기 전 Apple 원본을 그대로 둔다:
+  //     ttml      : 한글 표기 요청(l[script]=ko-Hang) 응답. Apple 한글 발음이 있으면 들어 있다 (정답 비교용)
+  //     latnTtml  : 로마자 요청(ko-Latn) 응답. Apple 로마자 발음 (한글 변환 입력)
+  //   변환 결과는 저장하지 않는다 (규칙이 바뀌면 저장한 원본으로 다시 돌려 보면 된다).
+  //   콘솔: amLyricsPlus.exportLyrics() → JSON 파일로 내려받기, archivedCount(), setArchive(false)
+  // ---------------------------------------------------------------------------
+  const ARCHIVE_DB = 'amlp-archive';
+  const ARCHIVE_STORE = 'songs';
+  const ARCHIVE_DELAY_MS = 3000; // 재생 직후 Apple 의 가사 요청과 겹치지 않도록
+  const archiveDb = (mode, fn) => idbRun(ARCHIVE_DB, ARCHIVE_STORE, mode, fn);
+  let rawMusic = null; // 감싸기 전 api.music (저장용 요청은 보강 없이 Apple 원본을 받는다)
+  let lyricsParams = null; // Apple 이 마지막으로 보낸 한글 표기 가사 요청 파라미터
+  const archiveDone = new Set(); // 이번 접속에서 확인을 마친 곡
+  const archiveJobs = new Map();
+
+  const ttmlOfResponse = (res) => {
+    const a = res && res.data && res.data.data && res.data.data[0] && res.data.data[0].attributes;
+    const t = a && (a.ttmlLocalizations || a.ttml);
+    return typeof t === 'string' && t ? t : null;
+  };
+
+  /** 재생 곡(MediaItem)의 catalog id. 보관함 곡은 playParams.catalogId 에 있다. */
+  function catalogIdOf(item) {
+    if (!item) return null;
+    const pp = item.playParams || (item.attributes && item.attributes.playParams) || {};
+    const id = pp.catalogId || item.catalogId || item.id;
+    return id && /^\d+$/.test(String(id)) ? String(id) : null;
+  }
+
+  const normText = (s) => (s || '').replace(/\s+/g, ' ').trim();
+
+  /** TTML 의 첫 transliteration 을 줄 키 → 발음 문자열로. */
+  function translitLines(ttml) {
+    const map = new Map();
+    const doc = ttml && parseXml(ttml);
+    const tl = doc && firstTransliteration(doc);
+    if (!tl) return map;
+    for (const el of tl.getElementsByTagName('text')) map.set(el.getAttribute('for'), normText(el.textContent));
+    return map;
+  }
+
+  /** TTML 에서 <transliterations> 부분만 (우리 결과는 원문 TTML 에 이것만 바꿔 넣으므로 저장은 이것만). */
+  function translitXml(ttml) {
+    const doc = ttml && parseXml(ttml);
+    const el = doc && doc.getElementsByTagName('transliterations')[0];
+    return el ? new XMLSerializer().serializeToString(el) : null;
+  }
+
+  /**
+   * 저장한 Apple 원본으로 우리 처리 결과를 시나리오마다 모두 만든다 (화면에 보여 주는 길과 같은 함수).
+   *   appleHangulFixed : Apple 한글에서 떨어진 받침을 합친 것 (fixStrayJamo, 바뀐 곳이 있을 때만)
+   *   romajiToHangul   : Apple 로마자 → 한글 변환 (Apple 로마자가 있을 때)
+   *   generatedRomaji  : 형태소 분석으로 만든 로마자 (Apple 발음이 있어도 비교용으로 만든다)
+   *   generatedHangul  : 형태소 분석 로마자 → 한글 변환
+   *   lines            : 줄마다 원문과 위 결과를 나란히 (검토용 표)
+   *   displayed        : 지금 설정에서 실제로 화면에 보이는 시나리오
+   */
+  async function processArchive(ttml, latnTtml) {
+    const errors = {};
+    const attempt = (name, fn) => {
+      try {
+        return fn();
+      } catch (e) {
+        errors[name] = String((e && e.message) || e);
+        return null;
+      }
+    };
+    const agents = attempt('normalizeAgents', () => normalizeAgents(ttml)) || ttml;
+    const base = attempt('fixStrayJamo', () => fixStrayJamo(agents)) || agents; // 화면 보강이 시작하는 TTML
+    const results = {};
+    results.romajiToHangul = latnTtml ? attempt('romajiToHangul', () => buildTtml(base, latnTtml, true)) : null;
+    let tk = null;
+    if (state.autoPron) {
+      tk = await loadTokenizer().catch((e) => {
+        errors.tokenizer = String((e && e.message) || e);
+        return null;
+      });
+    } else {
+      errors.tokenizer = 'auto pronunciation is off';
+    }
+    results.generatedRomaji = tk ? attempt('generatedRomaji', () => generateTransliteration(base, tk)) : null;
+    results.generatedHangul = results.generatedRomaji
+      ? attempt('generatedHangul', () => buildTtml(base, results.generatedRomaji, true, true))
+      : null;
+
+    const cols = {
+      appleHangul: translitLines(ttml),
+      appleHangulFixed: base !== agents ? translitLines(base) : new Map(),
+      appleRomaji: translitLines(latnTtml),
+      romajiToHangul: translitLines(results.romajiToHangul),
+      generatedRomaji: translitLines(results.generatedRomaji),
+      generatedHangul: translitLines(results.generatedHangul),
+    };
+    const doc = parseXml(base);
+    const lines = doc
+      ? ensureLyricLineKeys(doc).map((p) => {
+          const key = p.getAttributeNS(ITUNES_NS, 'key');
+          const row = { key, text: normText(p.textContent) };
+          for (const [name, map] of Object.entries(cols)) if (map.has(key)) row[name] = map.get(key);
+          return row;
+        })
+      : [];
+
+    // enhanceLyrics 와 같은 순서로 고른다
+    const hasHangul = cols.appleHangul.size > 0;
+    const apple = base !== agents ? 'appleHangulFixed' : 'appleHangul';
+    let displayed;
+    if (hasHangul && state.pronHangul) displayed = apple;
+    else if (latnTtml) displayed = state.pronHangul ? 'romajiToHangul' : 'appleRomaji';
+    else if (hasHangul) displayed = apple;
+    else if (results.generatedRomaji) displayed = state.pronHangul ? 'generatedHangul' : 'generatedRomaji';
+    else displayed = 'none';
+
+    return {
+      processedAt: new Date().toISOString(),
+      scriptVersion: VERSION,
+      settings: { pronHangul: state.pronHangul, autoPron: state.autoPron },
+      displayed,
+      outputs: {
+        appleHangulFixed: base !== agents ? translitXml(base) : null,
+        romajiToHangul: translitXml(results.romajiToHangul),
+        generatedRomaji: translitXml(results.generatedRomaji),
+        generatedHangul: translitXml(results.generatedHangul),
+      },
+      lines,
+      errors: Object.keys(errors).length ? errors : null,
+    };
+  }
+
+  /**
+   * 곡 하나의 가사 데이터를 저장한다. hangTtml 이 있으면 (방금 받은 Apple 응답) 다시 받지 않는다.
+   * 이미 저장한 곡은 스크립트 버전이 바뀌었을 때만 저장한 원본으로 결과를 다시 만든다 (force 면 항상).
+   */
+  function archiveSong(catalogId, hangTtml, { force = false } = {}) {
+    if (!state.archive || !rawMusic || !catalogId || !/^\d+$/.test(catalogId)) return null;
+    if (archiveDone.has(catalogId) && !force) return null;
+    if (archiveJobs.has(catalogId)) return archiveJobs.get(catalogId);
+    const job = (async () => {
+      const existing = await archiveDb('readonly', (s) => s.get(catalogId)).catch(() => undefined);
+      if (existing) {
+        if (existing.scriptVersion === VERSION && !force) return false;
+        const updated = { ...existing, ...(await processArchive(existing.ttml, existing.latnTtml)) };
+        await archiveDb('readwrite', (s) => s.put(updated, catalogId));
+        log(`archived lyrics of ${catalogId} reprocessed with v${VERSION}`);
+        return true;
+      }
+      const params = lyricsParams || { 'l[lyrics]': 'ko', 'l[script]': 'ko-Hang', extend: 'ttmlLocalizations' };
+      const path = `/v1/catalog/{{storefrontId}}/songs/${catalogId}/syllable-lyrics`;
+      const get = (p, q) => rawMusic(p, q).catch(() => null);
+      const ttml = hangTtml || ttmlOfResponse(await get(path, params));
+      if (!ttml || !KANA_RE.test(ttml)) return false; // 가사가 없거나 일본어가 아니다
+      const lang = String(params['l[script]'] || 'ko-Hang').split('-')[0];
+      const latnTtml = ttmlOfResponse(await get(path, { ...params, 'l[script]': `${lang}-Latn` }));
+      const songRes = await get(`/v1/catalog/{{storefrontId}}/songs/${catalogId}`, {});
+      const song = (songRes && songRes.data && songRes.data.data && songRes.data.data[0] && songRes.data.data[0].attributes) || {};
+      const doc = parseXml(ttml);
+      const latnDoc = latnTtml && parseXml(latnTtml);
+      const hasAppleRomaji = !!(latnDoc && firstTransliteration(latnDoc));
+      const record = {
+        catalogId,
+        savedAt: new Date().toISOString(),
+        title: song.name || null,
+        artist: song.artistName || null,
+        album: song.albumName || null,
+        lyricsLang: (doc && doc.documentElement.getAttribute('xml:lang')) || null,
+        timing: (doc && doc.documentElement.getAttribute('itunes:timing')) || null,
+        hasAppleHangul: !!(doc && firstTransliteration(doc)),
+        hasAppleRomaji,
+        ttml,
+        latnTtml: hasAppleRomaji ? latnTtml : null, // 로마자가 없으면 원문과 같은 TTML 이라 두지 않는다
+      };
+      Object.assign(record, await processArchive(ttml, record.latnTtml));
+      await archiveDb('readwrite', (s) => s.put(record, catalogId));
+      log(`archived lyrics of ${catalogId} (${record.title || '?'}; Hangul ${record.hasAppleHangul}, romaji ${record.hasAppleRomaji}, shown ${record.displayed})`);
+      return true;
+    })()
+      .catch((e) => {
+        warn('lyrics archive failed', e);
+        return false;
+      })
+      .finally(() => {
+        archiveJobs.delete(catalogId);
+        archiveDone.add(catalogId);
+      });
+    archiveJobs.set(catalogId, job);
+    return job;
+  }
+
+  /** 재생 곡이 바뀌면 그 곡을 저장한다 (가사 창을 열지 않아도). */
+  function hookArchive(mk) {
+    if (mk.__amlpArchiveHooked || !PAGE.MusicKit.Events) return;
+    mk.__amlpArchiveHooked = true;
+    mk.addEventListener(PAGE.MusicKit.Events.nowPlayingItemDidChange, (e) => {
+      const id = catalogIdOf(e && e.item);
+      if (id) setTimeout(() => archiveSong(id), ARCHIVE_DELAY_MS);
+    });
+  }
+
+  async function exportLyrics() {
+    const songs = await archiveDb('readonly', (s) => s.getAll());
+    const now = new Date();
+    const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((n) => String(n).padStart(2, '0')).join('');
+    const json = JSON.stringify({ format: 1, exportedAt: new Date().toISOString(), scriptVersion: VERSION, songs });
+    const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `amlp-lyrics-${date}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    log(`exported ${songs.length} song(s)`);
+    return songs.length;
+  }
+
+  function setArchive(value) {
+    state.archive = !!value;
+    writeBool(KEY_ARCHIVE, state.archive);
+    log('lyrics archive:', state.archive);
+  }
+
   function wrapApi(api) {
     if (!api || api.__amlpWrapped || typeof api.music !== 'function') return;
     const orig = api.music;
+    if (!rawMusic) rawMusic = (p, q) => orig.call(api, p, q);
     const enhanced = async function (path, params, ...rest) {
       let res = await orig.call(this, path, params, ...rest);
       try {
         const m = path.match(LYRICS_PATH_RE);
+        const hangRequest = params && typeof params['l[script]'] === 'string' && /-Hang$/.test(params['l[script]']);
+        if (hangRequest) {
+          // 고치기 전 Apple 원본 응답으로 저장한다
+          lyricsParams = { ...params };
+          archiveSong(decodeURIComponent(m[1]), ttmlOfResponse(res));
+        }
         res = mapTtml(res, normalizeAgents);
         res = mapTtml(res, fixStrayJamo);
         const script = params && params['l[script]'];
@@ -2018,6 +2256,7 @@ amp-lyrics-display-synced-line {
       if (!mk || !mk.api) return;
       wrapApi(mk.api);
       if (mk.api.v3) wrapApi(mk.api.v3);
+      hookArchive(mk);
     } catch (e) {
       warn('MusicKit hook failed', e);
     }
@@ -2272,6 +2511,7 @@ amp-lyrics-display-synced-line {
   //   amLyricsPlus.setBig(true) / amLyricsPlus.setNoBlur(true) / amLyricsPlus.setPronHangul(false)
   //   amLyricsPlus.stats / amLyricsPlus.songs() / amLyricsPlus.convert('kitto')
   //   amLyricsPlus.setAutoPronunciation(false) / amLyricsPlus.romanize('今日は東京へ行く')
+  //   저장한 가사: amLyricsPlus.exportLyrics() (JSON 내려받기) / archivedCount() / archive('곡 id') / setArchive(false)
   function setAutoPronunciation(value) {
     state.autoPron = !!value;
     writeBool(KEY_AUTO_PRON, state.autoPron);
@@ -2311,6 +2551,21 @@ amp-lyrics-display-synced-line {
     // 형태소 분석으로 한 줄을 로마자로 (사전을 받아 둔 뒤에 동작)
     romanize: async (text) => MecabLite.romanizeLine(await loadTokenizer(), [text]).pieces[0],
     injectInto: ensureStyle, // 테스트용: 임의의 ShadowRoot/document 에 스타일 주입
+    // 가사 데이터 저장 (변환 규칙 검토용)
+    get archiveEnabled() {
+      return state.archive;
+    },
+    setArchive,
+    exportLyrics,
+    archivedCount: () => archiveDb('readonly', (s) => s.count()),
+    archive: (catalogId) => archiveSong(String(catalogId), null, { force: true }) || Promise.resolve(false),
+    // 저장한 곡 전부를 지금 버전의 규칙으로 다시 변환 (규칙을 고친 뒤 비교할 때)
+    reprocessArchive: async () => {
+      const ids = await archiveDb('readonly', (s) => s.getAllKeys());
+      let n = 0;
+      for (const id of ids) if (await archiveSong(String(id), null, { force: true })) n++;
+      return n;
+    },
   };
 
   log(`v${VERSION} loaded (big: ${state.big}, noBlur: ${state.noBlur}, pronunciation: ${state.pronHangul ? 'Hangul' : 'romaji'})`);
@@ -2352,7 +2607,7 @@ amp-lyrics-display-synced-line {
 
   const DICT_FILE = 'unidic-lite-2.1.2.amld.gz';
   const CONFIG = {
-    version: '0.6.9',
+    version: '0.7.0',
     dictFile: DICT_FILE,
     // manifest.txt(JSON) + base64 조각들 (scripts/build-dict.mjs 가 만든다)
     dictBase: 'https://raw.githubusercontent.com/chiro0318/apple-music-extension/main/dict/unidic-lite-2.1.2/',
