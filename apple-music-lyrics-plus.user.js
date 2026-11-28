@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Apple Music Lyrics Plus
 // @namespace    https://music.apple.com/
-// @version      0.6.4
+// @version      0.6.5
 // @description  Apple Music 웹 가사를 보기 좋게: '발음을 크게', 블러 없애기, 한글 발음이 없는 곡에 로마자 발음 대체 + 한글 변환, 발음이 아예 없는 일본어 곡은 형태소 분석으로 자동 생성
 // @match        https://music.apple.com/*
 // @match        https://beta.music.apple.com/*
@@ -1044,28 +1044,48 @@ amp-lyrics-display-synced-line {
 }
 `;
 
+  // ---------------------------------------------------------------------------
+  // 싱크 없는 가사(amp-lyrics-display-static)의 발음
+  //   Apple 의 전체 가사 화면은 가사 데이터에 발음이 있어도 원문과 번역만 그린다.
+  //   데이터(host.lyrics)의 줄 발음을 원문 줄에 data-amlp-pron 으로 달고, 싱크 가사의
+  //   줄 단위 발음(.static-supplementary)과 같은 크기·간격으로 원문 아래에 보여 준다.
+  //   '발음 보기/가리기'(show-pronunciation)와 '발음을 크게'도 싱크 가사처럼 따른다.
+  //   Stencil 이 관리하는 글자 노드는 건드리지 않도록 속성 + 가상 요소로만 그린다.
+  // ---------------------------------------------------------------------------
+  const PRON_ATTR = 'data-amlp-pron';
   const STATIC_CSS = `
-[data-amlp-reading]::after {
-  content: attr(data-amlp-reading);
+:host([show-pronunciation]) [${PRON_ATTR}]::after {
+  content: attr(${PRON_ATTR});
   display: block;
-  font-size: .82em;
-  font-weight: 500;
-  opacity: .85;
+  margin-top: 0.2em;
+  font-size: var(--lyrics-line-supplementary-font-size, 15px);
+  line-height: var(--lyrics-line-supplementary-line-height, 1.2em);
+  white-space: pre-wrap;
 }
-.amlp-static-mode {
+`;
+  // 발음을 크게: 싱크 가사처럼 발음을 위로 올리고 원문과 크기를 맞바꾼다
+  const STATIC_BIG_CSS = `
+:host([show-pronunciation]) [${PRON_ATTR}] {
+  font-size: var(--lyrics-line-supplementary-font-size, 15px) !important;
+  line-height: var(--lyrics-line-supplementary-line-height, 1.2em) !important;
+}
+:host([show-pronunciation]) [${PRON_ATTR}]::after {
+  content: none;
+}
+:host([show-pronunciation]) [${PRON_ATTR}]::before {
+  content: attr(${PRON_ATTR});
   display: block;
-  margin-block: .5em 1em;
-  padding: .5em .8em;
-  color: inherit;
-  background: transparent;
-  border: 1px solid currentColor;
-  border-radius: .5em;
-  font: inherit;
-  cursor: pointer;
+  margin-bottom: 0.15em;
+  font-size: var(--lyrics-static-font-size, var(--lyrics-line-font-size, 22px));
+  line-height: var(--lyrics-line-line-height, 1.1818181818);
+  white-space: pre-wrap;
 }
 `;
   const currentCss = () =>
-    SPACING_CSS + STATIC_CSS + (state.big ? BIG_PRONUNCIATION_CSS : '') + (state.noBlur ? NO_BLUR_CSS : '');
+    SPACING_CSS +
+    STATIC_CSS +
+    (state.big ? BIG_PRONUNCIATION_CSS + STATIC_BIG_CSS : '') +
+    (state.noBlur ? NO_BLUR_CSS : '');
 
   /** 가사 줄 하나의 단어 group 에 발음 띄어쓰기 표시를 붙인다. */
   function markLine(lineEl) {
@@ -1093,62 +1113,52 @@ amp-lyrics-display-synced-line {
     for (const el of root.querySelectorAll('amp-lyrics-display-synced-line')) markLine(el);
   }
 
-  // The song-detail sheet renders plain vocalist text inside each static line.
-  // Keep Apple's text nodes intact so Stencil can update or reuse the same line.
-  const staticReadings = new WeakMap();
+  /** 가사 데이터 한 줄의 발음 문자열. 원문과 같거나 없으면 ''. (싱크 가사와 같은 띄어쓰기) */
+  function linePronunciation(line, content) {
+    let s = typeof line.transliterationText === 'string' ? line.transliterationText : '';
+    if (!s && Array.isArray(line.transliteration)) {
+      s = line.transliteration.map((w) => (w.content || '') + (w.hasTrailingWhitespace ? ' ' : '')).join('');
+    }
+    s = s.replace(/\s+/g, ' ').trim();
+    return s && s.toLowerCase() !== content.trim().toLowerCase() ? s : '';
+  }
+
+  /** 싱크 없는 가사의 줄마다 발음을 붙인다. 줄은 원문이 같은 데이터 줄과 순서대로 맞춘다. */
   function updateStaticLyrics(root) {
     if (root.host.localName !== 'amp-lyrics-display-static') return;
-    const lines = [...root.querySelectorAll('.static-line')];
-    const vocals = lines.map(line => line.firstElementChild).filter(Boolean);
-    let button = root.querySelector('.amlp-static-mode');
-    if (!state.autoPron || !vocals.some(el => KANA_RE.test(el.textContent))) {
-      button?.remove();
-      for (const el of root.querySelectorAll('[data-amlp-reading]')) el.removeAttribute('data-amlp-reading');
-      return;
-    }
-    if (!root.host.getClientRects().length) return;
-    if (!tokenizer) {
-      if (!tokenizerLoading && Date.now() - tokenizerFailedAt >= DICT_RETRY_MS) {
-        loadTokenizer().then(scan).catch(() => {});
+    const data = root.host.lyrics;
+    const lines = data && Array.isArray(data.verses) ? data.verses.flatMap((v) => v.lines || []) : [];
+    let next = 0;
+    for (const lineEl of root.querySelectorAll('.static-line')) {
+      const vocal = lineEl.firstElementChild;
+      if (!vocal) continue;
+      const text = vocal.textContent;
+      let j = next;
+      while (j < lines.length && lines[j].content !== text) j++;
+      let pron = '';
+      if (j < lines.length) {
+        pron = linePronunciation(lines[j], text);
+        next = j + 1;
       }
-      return;
-    }
-    if (!button) {
-      button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'amlp-static-mode';
-      button.addEventListener('click', () => setPronHangul(!state.pronHangul));
-      lines[0].before(button);
-    }
-    const label = t(state.pronHangul ? 'toRomaji' : 'toHangul');
-    if (button.textContent !== label) button.textContent = label;
-    for (const el of vocals) {
-      const original = el.textContent;
-      let reading = staticReadings.get(el);
-      if (reading?.original !== original) {
-        const { pieces, readable } = MecabLite.romanizeLine(tokenizer, [original]);
-        const romaji = readable ? pieces[0] : '';
-        reading = { original, romaji, hangul: RomajiToHangul.convert(romaji, { koreanSpacing: true }) };
-        staticReadings.set(el, reading);
+      if (pron) {
+        if (vocal.getAttribute(PRON_ATTR) !== pron) vocal.setAttribute(PRON_ATTR, pron);
+      } else if (vocal.hasAttribute(PRON_ATTR)) {
+        vocal.removeAttribute(PRON_ATTR);
       }
-      const value = state.pronHangul ? reading.hangul : reading.romaji;
-      if (!value) el.removeAttribute('data-amlp-reading');
-      else if (el.dataset.amlpReading !== value) el.dataset.amlpReading = value;
     }
   }
 
-  /** 가사 컨테이너 shadow root 의 변화를 지켜보다가 띄어쓰기 표시를 다시 붙인다. */
+  /**
+   * 가사 컨테이너 shadow root 의 변화를 지켜보다가 띄어쓰기·발음 표시를 다시 붙인다.
+   * 콜백은 Stencil 이 DOM 을 바꾼 직후(그리기 전)에 돌므로 발음이 한 박자 늦게 붙어
+   * 화면이 두 번 바뀌는 일이 없다. 속성 변화는 지켜보지 않으므로 스스로 다시 불리지 않는다.
+   */
   function observeContainer(root) {
     if (root.__amlpObserver) return;
-    let pending = false;
     root.__amlpObserver = new MutationObserver(() => {
-      if (pending) return;
-      pending = true;
-      requestAnimationFrame(() => {
-        pending = false;
-        markLines(root);
-        updateFooters(root);
-      });
+      markLines(root);
+      updateStaticLyrics(root);
+      updateFooters(root);
     });
     root.__amlpObserver.observe(root, { childList: true, subtree: true });
   }
@@ -1912,11 +1922,8 @@ amp-lyrics-display-synced-line {
    *    원래 값으로 되돌린다. 되돌릴 때 재생 곡 기준으로 다시 받고, 먼저 시작한 요청 결과는
    *    amp-lyrics 가 "catalogId 가 바뀌었다"며 버린다.
    */
-  function reloadLyrics({ skipGeneratedStatic = false } = {}) {
+  function reloadLyrics() {
     for (const el of document.querySelectorAll(LYRICS_TAG)) {
-      // Static sheets render the new script locally, without fetching the song again.
-      if (skipGeneratedStatic &&
-          el.shadowRoot?.querySelector('amp-lyrics-display-static')?.shadowRoot?.querySelector('.amlp-static-mode')) continue;
       const original = el.catalogId;
       const temp = original ? undefined : currentCatalogId;
       if (!original && !temp) continue;
@@ -1932,7 +1939,7 @@ amp-lyrics-display-synced-line {
     state.pronHangul = !!value;
     writeBool(KEY_PRON_HANGUL, state.pronHangul);
     scan();
-    reloadLyrics({ skipGeneratedStatic: true });
+    reloadLyrics();
     refreshMenus();
     log('pronunciation script:', state.pronHangul ? 'Hangul' : 'romaji');
   }
@@ -2172,7 +2179,7 @@ amp-lyrics-display-synced-line {
 
   const DICT_FILE = 'unidic-lite-2.1.2.amld.gz';
   const CONFIG = {
-    version: '0.6.4',
+    version: '0.6.5',
     dictFile: DICT_FILE,
     // manifest.txt(JSON) + base64 조각들 (scripts/build-dict.mjs 가 만든다)
     dictBase: 'https://raw.githubusercontent.com/chiro0318/apple-music-extension/main/dict/unidic-lite-2.1.2/',
