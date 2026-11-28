@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Apple Music Lyrics Plus
 // @namespace    https://music.apple.com/
-// @version      0.6.5
+// @version      0.6.6
 // @description  Apple Music 웹 가사를 보기 좋게: '발음을 크게', 블러 없애기, 한글 발음이 없는 곡에 로마자 발음 대체 + 한글 변환, 발음이 아예 없는 일본어 곡은 형태소 분석으로 자동 생성
 // @match        https://music.apple.com/*
 // @match        https://beta.music.apple.com/*
@@ -1051,9 +1051,40 @@ amp-lyrics-display-synced-line {
   //   줄 단위 발음(.static-supplementary)과 같은 크기·간격으로 원문 아래에 보여 준다.
   //   '발음 보기/가리기'(show-pronunciation)와 '발음을 크게'도 싱크 가사처럼 따른다.
   //   Stencil 이 관리하는 글자 노드는 건드리지 않도록 속성 + 가상 요소로만 그린다.
+  //
+  //   줄 모양도 싱크 가사 줄(.line)과 같은 CSS 변수를 쓰게 맞춘다. Apple 은 전체 가사에
+  //   따로 여백(--lyrics-static-padding-*)·글자(--lyrics-static-font-size/-weight, 줄 간격 15px)를
+  //   주는데, 사이드바·전체 화면이 싱크 가사용 변수(--lyrics-line-*)를 화면마다 다르게 주므로
+  //   같은 변수를 쓰면 어느 화면에서든 싱크 가사와 같은 크기·여백이 된다.
+  //   (이 CSS 는 싱크 가사 컨테이너에도 들어가므로 :host 는 전체 가사로 한정한다.
+  //    Apple 스타일은 adoptedStyleSheets 라 같은 우선순위면 Apple 이 이기므로 !important.)
   // ---------------------------------------------------------------------------
   const PRON_ATTR = 'data-amlp-pron';
   const STATIC_CSS = `
+:host(amp-lyrics-display-static) {
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+  font-size: var(--lyrics-line-font-size, 22px) !important;
+  font-weight: 700 !important;
+  line-height: var(--lyrics-line-line-height, 1.1818181818) !important;
+}
+.static-line {
+  margin: var(--lyrics-line-margin-top, 30px) var(--lyrics-line-margin-right, 45px)
+    var(--lyrics-line-margin-bottom, 0) var(--lyrics-line-margin-left, 20px);
+}
+.static-line > .primary-vocalist,
+.static-line > .secondary-vocalist {
+  margin-bottom: 0 !important;
+}
+/* 번역: 싱크 가사의 번역 줄(.secondary)과 같은 크기·간격 */
+.static-line > .translation {
+  font-size: var(--lyrics-line-secondary-font-size, 13px) !important;
+  line-height: var(--lyrics-line-secondary-line-height, 1.2em) !important;
+  transform: none !important;
+}
+.static-line > .translation.translation-shown {
+  margin-top: 0.2em !important;
+}
 :host([show-pronunciation]) [${PRON_ATTR}]::after {
   content: attr(${PRON_ATTR});
   display: block;
@@ -1076,7 +1107,7 @@ amp-lyrics-display-synced-line {
   content: attr(${PRON_ATTR});
   display: block;
   margin-bottom: 0.15em;
-  font-size: var(--lyrics-static-font-size, var(--lyrics-line-font-size, 22px));
+  font-size: var(--lyrics-line-font-size, 22px);
   line-height: var(--lyrics-line-line-height, 1.1818181818);
   white-space: pre-wrap;
 }
@@ -1934,6 +1965,63 @@ amp-lyrics-display-synced-line {
     }
   }
 
+  /**
+   * amp-lyrics 가 이전 곡의 전체 가사를 계속 보여 주는 문제 고치기.
+   *   Apple 의 renderInnerComponent 는 불러온 TTML(fetchedTtml)이 남아 있고 전체 가사로 볼 곡이면
+   *   loadingState 와 상관없이 그 가사를 그린다. 그래서 싱크 없는 곡에서 곡이 바뀌면
+   *   로딩 화면 없이 이전 가사가 남고, 다음 곡의 가사 데이터가 비었거나 catalog id 가 없으면
+   *   fetchedTtml 이 지워지지 않아 이전 가사가 계속 머문다.
+   *   → 가사를 다 불러온 상태(loadingState 3)가 아니면 fetchedTtml 을 없는 셈 치고 그린다.
+   *   컴포넌트 클래스는 Stencil 이 불러오는 모듈과 같은 주소로 import 해서 얻는다
+   *   (모듈은 주소마다 한 번만 실행되므로 이미 쓰이는 클래스와 같다).
+   */
+  const LOADED_STATE = 3;
+  let lyricsComponentPatch = null;
+  function patchLyricsComponent() {
+    if (lyricsComponentPatch) return lyricsComponentPatch;
+    lyricsComponentPatch = (async () => {
+      const esm = document.querySelector('script[src*="musickit-components.esm.js"]');
+      if (!esm) throw new Error('musickit-components loader not found');
+      const text = await (await fetch(esm.src)).text();
+      const m = /\["(p-[0-9a-f]+)",\[\[\d+,"amp-lyrics",/.exec(text);
+      if (!m) throw new Error('amp-lyrics bundle not found');
+      const mod = await import(new URL(`./${m[1]}.entry.js`, esm.src).href);
+      const Cmp = Object.values(mod).find(
+        (c) =>
+          c &&
+          c.prototype &&
+          typeof c.prototype.renderInnerComponent === 'function' &&
+          typeof c.prototype.loadSongLyrics === 'function',
+      );
+      const proto = Cmp && Cmp.prototype;
+      if (!proto) throw new Error('amp-lyrics component not found');
+      if (proto.__amlpPatched) return;
+      const orig = proto.renderInnerComponent;
+      proto.renderInnerComponent = function () {
+        if (this.loadingState === LOADED_STATE || this.ttml || this.fetchedTtml === undefined) return orig.call(this);
+        const saved = this.fetchedTtml;
+        this.fetchedTtml = undefined; // 상태 값이 아니라 다시 그리기를 부르지 않는다
+        try {
+          return orig.call(this);
+        } finally {
+          this.fetchedTtml = saved;
+        }
+      };
+      proto.__amlpPatched = true;
+      log('amp-lyrics render patched');
+    })().catch((e) => {
+      warn('amp-lyrics patch failed', e);
+      // 로더가 아직 없었을 수 있으니 몇 번만 다시 해 본다
+      if (++lyricsComponentPatchFailures < 5) {
+        setTimeout(() => {
+          lyricsComponentPatch = null;
+        }, 10000);
+      }
+    });
+    return lyricsComponentPatch;
+  }
+  let lyricsComponentPatchFailures = 0;
+
   function setPronHangul(value) {
     if (!!value === state.pronHangul) return;
     state.pronHangul = !!value;
@@ -2081,6 +2169,8 @@ amp-lyrics-display-synced-line {
   hookMusicKit();
   setInterval(() => {
     hookMusicKit(); // MusicKit 인스턴스는 앱이 뜬 뒤에 생기므로 계속 확인 (이미 감쌌으면 무시)
+    // amp-lyrics 가 등록된 뒤에 컴포넌트를 고친다 (실패했으면 잠시 뒤 다시)
+    if (!lyricsComponentPatch && window.customElements && customElements.get(LYRICS_TAG)) patchLyricsComponent();
     scan();
     markLoaded(PAGE.MusicKit ? 'musickit' : 'no-musickit');
   }, 1000);
@@ -2179,7 +2269,7 @@ amp-lyrics-display-synced-line {
 
   const DICT_FILE = 'unidic-lite-2.1.2.amld.gz';
   const CONFIG = {
-    version: '0.6.5',
+    version: '0.6.6',
     dictFile: DICT_FILE,
     // manifest.txt(JSON) + base64 조각들 (scripts/build-dict.mjs 가 만든다)
     dictBase: 'https://raw.githubusercontent.com/chiro0318/apple-music-extension/main/dict/unidic-lite-2.1.2/',
