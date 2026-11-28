@@ -50,7 +50,8 @@
 apple-music-lyrics-plus.user.js   유저스크립트 (배포 파일)
 src/romaji-to-hangul.js           로마자 → 한글 변환기 (원본)
 src/mecab-lite.js                 형태소 분석기 + 가사 로마자 생성기 (원본)
-dict/unidic-lite-2.1.2.amld.gz    분석기 사전 묶음 (scripts/build-dict.mjs 로 생성, 라이선스는 dict/LICENSE-unidic.txt)
+dict/unidic-lite-2.1.2/           분석기 사전 (gzip 묶음을 base64 조각으로 나눈 것 + manifest.txt.
+                                  scripts/build-dict.mjs 로 생성, 라이선스는 dict/LICENSE-unidic.txt)
 scripts/build.mjs                 src/ 모듈들을 유저스크립트 안에 복사
 scripts/build-dict.mjs            unidic-lite 사전 → 사전 묶음
 scripts/test-romaji.mjs           변환기 회귀 테스트 (기대값은 Apple 자동 생성 한글 발음)
@@ -108,7 +109,11 @@ await amLyricsPlus.romanize('今日は東京へ行く')  // → kyou wa toukyou 
   `/v1/catalog/{국가}/songs/{id}/syllable-lyrics?l[script]=ko-Hang` 을 요청합니다.
   이 함수를 감싸서 응답 TTML 을 고칩니다. 한글 발음이 없으면 `l[script]=ko-Latn` 으로 로마자를 받아와 끼워 넣습니다.
   로마자도 없으면 원문 줄을 형태소 분석해 같은 형식의 로마자 TTML 을 만들어 끼워 넣습니다 (단어 타이밍은 원문 그대로).
-- **사전 받기**: Apple Music 의 CSP 가 외부 주소로의 `fetch` 를 막으므로 `GM_xmlhttpRequest` 로 받습니다
-  (`@grant GM_xmlhttpRequest`, `@connect raw.githubusercontent.com`).
+- **실행 구조**: 스크립트는 두 부분입니다.
+  - 로더(파일 맨 아래)는 매니저가 콘텐츠 스크립트 컨텍스트에 넣습니다 (`@inject-into content`, `@sandbox DOM`).
+    Safari 의 Userscripts 는 GM API 를 이 컨텍스트에서만 주기 때문입니다.
+  - 로더가 본체(`amlpMain`)를 `blob:` 스크립트로 페이지 컨텍스트에 넣습니다. Apple Music 의 CSP 는 인라인 스크립트는 막지만 `blob:` 은 허용합니다.
+  - 본체는 페이지에서 MusicKit 과 웹 컴포넌트를 다룹니다. 페이지는 CSP 때문에 외부 주소를 못 받으므로,
+    사전이 필요하면 `postMessage` 로 로더에게 부탁하고 로더가 `GM.xmlHttpRequest` 로 받아 넘깁니다 (`@connect raw.githubusercontent.com`).
 - **화면**: 가사 줄은 `amp-lyrics-display-time-synced` 의 shadow root 안에 그려지므로 그곳에 스타일을 넣습니다.
 - **메뉴**: `amp-contextual-menu-button.lyrics-translation-button` 의 `config.items` 에 항목을 덧붙입니다.

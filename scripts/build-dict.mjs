@@ -5,7 +5,12 @@
 // 결과 표시에 필요한 자질(품사 1·2, 활용형, 발음형, 가나형)만 남긴다. 분석 결과는 원본 사전과 같다.
 // 연접 비용표는 똑같은 행·열을 하나로 합치고, 행마다 앞 값과의 차이로 바꿔 gzip 이 잘 줄이게 한다.
 // 형식은 src/mecab-lite.js 의 parseBundle 과 맞춘다.
-import { readFileSync, writeFileSync, statSync } from 'node:fs';
+//
+// 배포 형태: gzip 한 묶음을 base64 텍스트 조각(약 4MB)으로 나누고 manifest.txt(JSON) 에 크기와 체크섬을 적는다.
+// 확장자를 .txt 로 두는 건 매니저가 JSON 응답을 따로 처리하다 멈추는 경우(Stay)를 피하려는 것이다.
+// 유저스크립트 매니저마다 바이너리 응답(arraybuffer) 지원이 제각각이라(Stay 구버전은 빈 객체를 돌려준다)
+// 어디서나 되는 짧은 ASCII 텍스트로 받는다.
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,10 +18,22 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const [dicdir, outArg] = process.argv.slice(2);
 if (!dicdir) {
-  console.error('usage: node scripts/build-dict.mjs <unidic-lite dicdir> [out.gz]');
+  console.error('usage: node scripts/build-dict.mjs <unidic-lite dicdir> [out dir]');
   process.exit(1);
 }
-const out = outArg || join(root, 'dict/unidic-lite-2.1.2.amld.gz');
+const DICT_FILE = 'unidic-lite-2.1.2.amld.gz'; // 유저스크립트의 DICT_FILE (브라우저 캐시 키) 과 같아야 한다
+const outDir = outArg || join(root, 'dict/unidic-lite-2.1.2');
+const PART_BYTES = 3 * 1024 * 1024; // 3의 배수 → 조각마다 base64 를 따로 풀 수 있다 (약 4MB 텍스트)
+
+function adler32(bytes) {
+  let a = 1;
+  let b = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    a = (a + bytes[i]) % 65521;
+    b = (b + a) % 65521;
+  }
+  return ((b << 16) | a) >>> 0;
+}
 
 const MAGIC = 0xef718f77;
 const HEADER = 72;
@@ -199,8 +216,18 @@ table.forEach(([o, n], i) => {
   sections[i].copy(bundle, o);
 });
 
-writeFileSync(out, gzipSync(bundle, { level: 9 }));
+const gz = gzipSync(bundle, { level: 9 });
+mkdirSync(outDir, { recursive: true });
+const parts = [];
+for (let i = 0, off = 0; off < gz.length; i++, off += PART_BYTES) {
+  const chunk = gz.subarray(off, off + PART_BYTES);
+  const name = `part-${String(i).padStart(2, '0')}.txt`;
+  writeFileSync(join(outDir, name), chunk.toString('base64'));
+  parts.push({ name, size: chunk.length });
+}
+const manifest = { format: 1, file: DICT_FILE, size: gz.length, adler32: adler32(gz), parts };
+writeFileSync(join(outDir, 'manifest.txt'), JSON.stringify(manifest, null, 1) + '\n');
 console.log(
   `features ${features.size}, matrix ${rsize}x${lsize} -> ${rows.length}x${cols.length}\n` +
-    `bundle ${(bundle.length / 1e6).toFixed(1)}MB -> ${out} ${(statSync(out).size / 1e6).toFixed(1)}MB gzip`,
+    `bundle ${(bundle.length / 1e6).toFixed(1)}MB, gzip ${(gz.length / 1e6).toFixed(1)}MB -> ${outDir} (${parts.length} base64 parts)`,
 );

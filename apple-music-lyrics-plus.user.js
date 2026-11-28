@@ -1,16 +1,16 @@
 // ==UserScript==
 // @name         Apple Music Lyrics Plus
 // @namespace    https://music.apple.com/
-// @version      0.6.0
+// @version      0.6.1
 // @description  Apple Music 웹 가사를 보기 좋게: '발음을 크게', 블러 없애기, 한글 발음이 없는 곡에 로마자 발음 대체 + 한글 변환, 발음이 아예 없는 일본어 곡은 형태소 분석으로 자동 생성
 // @match        https://music.apple.com/*
 // @match        https://beta.music.apple.com/*
 // @run-at       document-start
-// @grant        GM_xmlhttpRequest
 // @grant        GM.xmlHttpRequest
-// @grant        unsafeWindow
+// @grant        GM_xmlhttpRequest
 // @connect      raw.githubusercontent.com
-// @sandbox      raw
+// @inject-into  content
+// @sandbox      DOM
 // @homepageURL  https://github.com/chiro0318/apple-music-extension
 // @supportURL   https://github.com/chiro0318/apple-music-extension/issues
 // @updateURL    https://raw.githubusercontent.com/chiro0318/apple-music-extension/main/apple-music-lyrics-plus.user.js
@@ -47,17 +47,29 @@
  *   → api.music 을 감싸서 한글 발음이 없으면 로마자를 받아와 끼워 넣고, 설정에 따라 한글로 변환한다.
  *   한글도 로마자도 없는 일본어 곡은 형태소 분석기(MecabLite + unidic-lite 사전)로 로마자를 만들어 같은 길로 넣는다.
  *   사전(약 25MB)은 그런 곡을 처음 만났을 때 GitHub 에서 한 번 받아 IndexedDB 에 저장한다.
- *   Apple Music 의 CSP 가 외부 주소 fetch 를 막으므로 GM_xmlhttpRequest 로 받는다.
+ *
+ *  실행 구조 (두 컨텍스트):
+ *   - 로더(맨 아래): 매니저가 콘텐츠 스크립트 컨텍스트에 넣는다 (@inject-into content / @sandbox DOM).
+ *     GM.xmlHttpRequest 는 여기서만 쓸 수 있다 (Safari Userscripts 는 페이지 컨텍스트에 GM API 를 주지 않는다).
+ *     본체(amlpMain)를 blob: <script> 로 페이지 컨텍스트에 넣고, 본체가 요청하면 사전을 받아 postMessage 로 넘긴다.
+ *   - 본체(amlpMain): 페이지 컨텍스트에서 MusicKit / 웹 컴포넌트를 건드린다.
+ *     Apple Music 의 CSP 가 페이지의 외부 fetch 를 막지만 script-src 에 blob: 은 허용한다.
  */
 
-(() => {
+/**
+ * 본체. 로더가 소스 문자열로 페이지 컨텍스트에 넣으므로 바깥 변수를 쓰면 안 된다 (config 로만 받는다).
+ * config: { version, dictFile, dictBase, bridge }
+ */
+function amlpMain(config) {
   'use strict';
 
-  const VERSION = '0.6.0';
+  // 매니저 두 개에 설치돼 있거나 로더가 다시 넣어도 한 번만 실행한다.
+  if (window.__amlpMain) return;
+  window.__amlpMain = config.version;
+
+  const VERSION = config.version;
   const TAG = '[AM Lyrics+]';
-  // @grant 가 있으면 매니저에 따라 window 가 감싸질 수 있으므로 페이지 객체는 unsafeWindow 로 접근한다.
-  // eslint-disable-next-line no-undef
-  const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  const PAGE = window;
 
   // 가사 줄(amp-lyrics-display-synced-line)을 자기 shadow root 안에 렌더링하는 컴포넌트들
   const LINE_CONTAINER_TAGS = new Set(['amp-lyrics-display-time-synced', 'amp-lyrics-display-static']);
@@ -1337,8 +1349,7 @@ amp-lyrics-display-synced-line {
   // ---------------------------------------------------------------------------
   // 발음 자동 생성 (한글도 로마자도 없는 일본어 곡)
   // ---------------------------------------------------------------------------
-  const DICT_FILE = 'unidic-lite-2.1.2.amld.gz';
-  const DICT_URL = `https://raw.githubusercontent.com/chiro0318/apple-music-extension/main/dict/${DICT_FILE}`;
+  const DICT_FILE = config.dictFile;
   const DICT_DB = 'amlp';
   const DICT_STORE = 'files';
   const DICT_RETRY_MS = 10 * 60 * 1000; // 받기에 실패하면 이 시간 동안 다시 시도하지 않는다
@@ -1371,24 +1382,39 @@ amp-lyrics-display-synced-line {
     });
   }
 
-  /** 사전 파일(gzip)을 받는다. CSP 를 피하려고 매니저의 GM_xmlhttpRequest 를 쓴다. */
+  /**
+   * 사전 파일(gzip)을 로더에게 받아 온다.
+   * 페이지 컨텍스트는 Apple CSP 때문에 외부 주소를 못 받으므로, GM.xmlHttpRequest 를 쓸 수 있는
+   * 로더(콘텐츠 스크립트)에 postMessage 로 부탁한다. 로더가 바로 'ack' 를 보내지 않으면 없다고 본다.
+   */
   function downloadDict() {
-    /* eslint-disable no-undef */
-    const gmXhr =
-      (typeof GM !== 'undefined' && GM && GM.xmlHttpRequest) ||
-      (typeof GM_xmlhttpRequest !== 'undefined' ? GM_xmlhttpRequest : null);
-    /* eslint-enable no-undef */
-    if (!gmXhr) return fetch(DICT_URL).then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))));
     return new Promise((resolve, reject) => {
-      gmXhr({
-        method: 'GET',
-        url: DICT_URL,
-        responseType: 'arraybuffer',
-        timeout: 120000,
-        onload: (r) => (r.status === 200 && r.response ? resolve(r.response) : reject(new Error(`HTTP ${r.status}`))),
-        onerror: () => reject(new Error('network error')),
-        ontimeout: () => reject(new Error('timeout')),
-      });
+      const id = Math.random().toString(36).slice(2);
+      let ackTimer = setTimeout(() => finish(new Error('dictionary loader not available')), 5000);
+      let doneTimer = null;
+      function finish(error, data) {
+        clearTimeout(ackTimer);
+        clearTimeout(doneTimer);
+        window.removeEventListener('message', onMessage);
+        if (error) reject(error);
+        else resolve(data);
+      }
+      function onMessage(e) {
+        const m = e.data;
+        if (!m || m.amlp !== config.bridge || m.id !== id) return;
+        if (m.type === 'ack') {
+          clearTimeout(ackTimer);
+          ackTimer = null;
+          doneTimer = setTimeout(() => finish(new Error('dictionary download timeout')), 10 * 60 * 1000);
+        } else if (m.type === 'response') {
+          if (m.error) finish(new Error(m.error));
+          else if (m.data instanceof ArrayBuffer) finish(null, m.data);
+          else if (m.data && m.data.buffer instanceof ArrayBuffer) finish(null, m.data.buffer);
+          else finish(new Error('dictionary loader sent no data'));
+        }
+      }
+      window.addEventListener('message', onMessage);
+      window.postMessage({ amlp: config.bridge, type: 'request', id }, location.origin);
     });
   }
 
@@ -1925,4 +1951,160 @@ amp-lyrics-display-synced-line {
   };
 
   log(`v${VERSION} loaded (big: ${state.big}, noBlur: ${state.noBlur}, pronunciation: ${state.pronHangul ? 'Hangul' : 'romaji'})`);
+}
+
+// -----------------------------------------------------------------------------
+// 로더 (매니저가 넣은 컨텍스트에서 실행: 보통 콘텐츠 스크립트)
+// -----------------------------------------------------------------------------
+(() => {
+  'use strict';
+
+  const DICT_FILE = 'unidic-lite-2.1.2.amld.gz';
+  const CONFIG = {
+    version: '0.6.1',
+    dictFile: DICT_FILE,
+    // manifest.txt(JSON) + base64 조각들 (scripts/build-dict.mjs 가 만든다)
+    dictBase: 'https://raw.githubusercontent.com/chiro0318/apple-music-extension/main/dict/unidic-lite-2.1.2/',
+    bridge: 'amlp-dict',
+  };
+  const TAG = '[AM Lyrics+ loader]';
+
+  // 1) 사전 제공: 본체가 postMessage 로 부탁하면 GM.xmlHttpRequest 로 받아 넘긴다.
+  //    받을 주소는 고정이다 (페이지가 보낸 주소를 받지 않는다).
+  //    매니저마다 바이너리 응답 지원이 달라서(Stay 구버전은 arraybuffer 를 빈 객체로 준다)
+  //    사전은 base64 텍스트 조각으로 받아 여기서 바이트로 되돌리고, 크기와 체크섬을 확인한다.
+  /* eslint-disable no-undef */
+  const gmXhr =
+    (typeof GM !== 'undefined' && GM && typeof GM.xmlHttpRequest === 'function' && GM.xmlHttpRequest) ||
+    (typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest : null);
+  /* eslint-enable no-undef */
+
+  // 텍스트로 받는다. 매니저가 JSON 을 미리 객체로 풀어 주는 경우도 받아들인다.
+  // 매니저가 콜백을 끝내 부르지 않는 경우가 있어(Stay) 시간 제한을 따로 둔다.
+  const GET_TIMEOUT_MS = 3 * 60 * 1000;
+  const getText = (url) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`no response ${url}`)), GET_TIMEOUT_MS + 5000);
+      const ok = (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      };
+      const fail = (e) => {
+        clearTimeout(timer);
+        reject(e);
+      };
+      try {
+        gmXhr({
+          method: 'GET',
+          url,
+          responseType: 'text',
+          timeout: GET_TIMEOUT_MS,
+          onload: (r) => {
+            try {
+              let body = typeof r.response === 'string' ? r.response : r.responseText;
+              if (typeof body !== 'string' && r.response && typeof r.response === 'object') body = r.response;
+              if (r.status === 200 && body != null) ok(body);
+              else fail(new Error(`HTTP ${r.status} ${url}`));
+            } catch (e) {
+              fail(e);
+            }
+          },
+          onerror: () => fail(new Error(`network error ${url}`)),
+          ontimeout: () => fail(new Error(`timeout ${url}`)),
+        });
+      } catch (e) {
+        fail(e);
+      }
+    });
+
+  const adler32 = (bytes) => {
+    let a = 1;
+    let b = 0;
+    for (let i = 0; i < bytes.length; i++) {
+      a = (a + bytes[i]) % 65521;
+      b = (b + a) % 65521;
+    }
+    return ((b << 16) | a) >>> 0;
+  };
+
+  async function downloadDict(progress) {
+    progress('manifest');
+    const raw = await getText(`${CONFIG.dictBase}manifest.txt`);
+    const manifest = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (manifest.format !== 1 || manifest.file !== CONFIG.dictFile) throw new Error('dictionary manifest mismatch');
+    const out = new Uint8Array(manifest.size);
+    let offset = 0;
+    for (const [i, part] of manifest.parts.entries()) {
+      progress(`part ${i + 1}/${manifest.parts.length}`);
+      const text = await getText(CONFIG.dictBase + part.name);
+      if (typeof text !== 'string') throw new Error(`dictionary part ${part.name} is not text`);
+      const bin = atob(text.trim());
+      if (bin.length !== part.size || offset + bin.length > out.length) throw new Error(`dictionary part ${part.name} broken`);
+      for (let i = 0; i < bin.length; i++) out[offset + i] = bin.charCodeAt(i);
+      offset += bin.length;
+    }
+    if (offset !== manifest.size || adler32(out) !== manifest.adler32) throw new Error('dictionary checksum mismatch');
+    return out.buffer;
+  }
+
+  if (gmXhr) {
+    let pending = null; // 동시에 여러 번 부탁해도 한 번만 받는다
+    window.addEventListener('message', (e) => {
+      const m = e.data;
+      if (!m || m.amlp !== CONFIG.bridge || m.type !== 'request' || typeof m.id !== 'string') return;
+      const reply = (msg) => window.postMessage({ amlp: CONFIG.bridge, id: m.id, ...msg }, location.origin);
+      reply({ type: 'ack' });
+      if (!pending) {
+        // 진행 상황은 본체가 무시하지만, 문제를 찾을 때 페이지에서 볼 수 있다.
+        pending = downloadDict((step) => reply({ type: 'progress', step })).finally(() => {
+          pending = null;
+        });
+      }
+      pending.then(
+        (data) => reply({ type: 'response', data }),
+        (err) => reply({ type: 'response', error: String((err && err.message) || err) }),
+      );
+    });
+  } else {
+    console.warn(TAG, 'GM.xmlHttpRequest unavailable; pronunciation generation will not work');
+  }
+
+  // 2) 본체를 페이지 컨텍스트에 넣는다. Apple CSP 는 인라인 스크립트는 막지만 blob: 은 허용한다.
+  //    넣지 못하면(이미 페이지 컨텍스트에서 실행 중인 매니저 등) 여기서 바로 실행한다.
+  const source = `(${amlpMain.toString()})(${JSON.stringify(CONFIG)});\n//# sourceURL=amlp-main.js`;
+  const runHere = (why) => {
+    console.warn(TAG, `running in the current context (${why})`);
+    amlpMain(CONFIG);
+  };
+  const inject = () => {
+    const parent = document.head || document.documentElement;
+    if (!parent) return false;
+    let url;
+    try {
+      url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+    } catch (e) {
+      runHere(`blob failed: ${e}`);
+      return true;
+    }
+    const script = document.createElement('script');
+    script.src = url;
+    script.onload = () => {
+      URL.revokeObjectURL(url);
+      script.remove();
+    };
+    script.onerror = () => {
+      URL.revokeObjectURL(url);
+      script.remove();
+      runHere('blob script blocked');
+    };
+    parent.appendChild(script);
+    return true;
+  };
+  if (!inject()) {
+    // document-start 직후라 아직 <html> 이 없으면 생길 때 넣는다.
+    const mo = new MutationObserver(() => {
+      if (inject()) mo.disconnect();
+    });
+    mo.observe(document, { childList: true, subtree: true });
+  }
 })();

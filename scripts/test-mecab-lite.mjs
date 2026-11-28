@@ -1,4 +1,4 @@
-// 형태소 분석 로마자 생성기 회귀 테스트. 사전 묶음(dict/)이 있어야 한다.
+// 형태소 분석 로마자 생성기 회귀 테스트. 사전 조각(dict/unidic-lite-2.1.2/)이 있어야 한다.
 //   node scripts/test-mecab-lite.mjs
 import { readFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
@@ -10,7 +10,12 @@ const require = createRequire(import.meta.url);
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const ML = require('../src/mecab-lite.js');
 
-const raw = gunzipSync(readFileSync(join(root, 'dict/unidic-lite-2.1.2.amld.gz')));
+// dict/ 의 base64 조각을 이어 붙여 묶음(gzip)을 되살린다 (유저스크립트 로더와 같은 방식)
+const dictDir = join(root, 'dict/unidic-lite-2.1.2');
+const manifest = JSON.parse(readFileSync(join(dictDir, 'manifest.txt'), 'utf8'));
+const gz = Buffer.concat(manifest.parts.map((p) => Buffer.from(readFileSync(join(dictDir, p.name), 'utf8'), 'base64')));
+if (gz.length !== manifest.size) throw new Error('dictionary parts do not add up to manifest size');
+const raw = gunzipSync(gz);
 const tk = new ML.Tokenizer(ML.parseBundle(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)));
 
 // [가사 조각(단어 span), 기대 로마자, 기대 띄어쓰기(조각 앞에서 단어가 시작하면 1)]

@@ -1,0 +1,40 @@
+{
+ "format": 1,
+ "file": "unidic-lite-2.1.2.amld.gz",
+ "size": 24613102,
+ "adler32": 87571458,
+ "parts": [
+  {
+   "name": "part-00.txt",
+   "size": 3145728
+  },
+  {
+   "name": "part-01.txt",
+   "size": 3145728
+  },
+  {
+   "name": "part-02.txt",
+   "size": 3145728
+  },
+  {
+   "name": "part-03.txt",
+   "size": 3145728
+  },
+  {
+   "name": "part-04.txt",
+   "size": 3145728
+  },
+  {
+   "name": "part-05.txt",
+   "size": 3145728
+  },
+  {
+   "name": "part-06.txt",
+   "size": 3145728
+  },
+  {
+   "name": "part-07.txt",
+   "size": 2593006
+  }
+ ]
+}
