@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Apple Music Lyrics Plus
 // @namespace    https://music.apple.com/
-// @version      0.6.6
+// @version      0.6.7
 // @description  Apple Music 웹 가사를 보기 좋게: '발음을 크게', 블러 없애기, 한글 발음이 없는 곡에 로마자 발음 대체 + 한글 변환, 발음이 아예 없는 일본어 곡은 형태소 분석으로 자동 생성
 // @match        https://music.apple.com/*
 // @match        https://beta.music.apple.com/*
@@ -1058,15 +1058,32 @@ amp-lyrics-display-synced-line {
   //   같은 변수를 쓰면 어느 화면에서든 싱크 가사와 같은 크기·여백이 된다.
   //   (이 CSS 는 싱크 가사 컨테이너에도 들어가므로 :host 는 전체 가사로 한정한다.
   //    Apple 스타일은 adoptedStyleSheets 라 같은 우선순위면 Apple 이 이기므로 !important.)
+  //
+  //   스크롤 영역도 싱크 가사 컨테이너(amp-lyrics-display-time-synced)처럼:
+  //   - 시작 여백: 싱크 가사는 첫 줄 앞에 '높이 × offset-ratio'(사이드바 0.15, 전체 화면 0.4) 빈 칸을
+  //     둔다. 같은 값을 --amlp-static-top 으로 넣어 첫 줄이 같은 자리에서 시작한다 (updateStaticOffset).
+  //   - 세로 스크롤만, 스크롤 막대 없음, 가로 스크롤 없음
+  //   - 위아래 흐림(mask)도 싱크 가사와 같은 --lyrics-linear-gradient
+  //   - 바깥 .lyrics__lyrics 는 스크롤하지 않는다 (hostCss) → 스크롤 요소는 하나
   // ---------------------------------------------------------------------------
   const PRON_ATTR = 'data-amlp-pron';
+  const STATIC_TOP_VAR = '--amlp-static-top';
   const STATIC_CSS = `
 :host(amp-lyrics-display-static) {
+  padding-top: var(${STATIC_TOP_VAR}, var(--lyrics-static-padding-top, 18px)) !important;
   padding-left: 0 !important;
   padding-right: 0 !important;
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
+  scrollbar-width: none !important;
+  mask-image: var(--lyrics-linear-gradient, linear-gradient(180deg, #000 0, rgba(0, 0, 0, 0) 100%)) !important;
+  mask-composite: var(--lyrics-mask-composite, initial) !important;
   font-size: var(--lyrics-line-font-size, 22px) !important;
   font-weight: 700 !important;
   line-height: var(--lyrics-line-line-height, 1.1818181818) !important;
+}
+:host(amp-lyrics-display-static)::-webkit-scrollbar {
+  display: none !important;
 }
 .static-line {
   margin: var(--lyrics-line-margin-top, 30px) var(--lyrics-line-margin-right, 45px)
@@ -1154,9 +1171,29 @@ amp-lyrics-display-synced-line {
     return s && s.toLowerCase() !== content.trim().toLowerCase() ? s : '';
   }
 
+  /**
+   * 싱크 없는 가사의 시작 여백을 싱크 가사의 첫 줄 앞 빈 칸과 같게 한다.
+   * 싱크 가사: 빈 칸 높이 = 컨테이너 높이 × amp-lyrics 의 offset-ratio (없으면 Apple 기본 여백을 둔다).
+   */
+  function updateStaticOffset(root) {
+    const st = root.host;
+    const lyricsHost = lyricsHostOf(root);
+    const ratio = Number(lyricsHost && lyricsHost.offsetRatio);
+    const height = st.getBoundingClientRect().height;
+    const value = ratio > 0 && height > 0 ? `${height * ratio}px` : '';
+    if (st.style.getPropertyValue(STATIC_TOP_VAR) === value) return;
+    if (value) st.style.setProperty(STATIC_TOP_VAR, value);
+    else st.style.removeProperty(STATIC_TOP_VAR);
+  }
+
   /** 싱크 없는 가사의 줄마다 발음을 붙인다. 줄은 원문이 같은 데이터 줄과 순서대로 맞춘다. */
   function updateStaticLyrics(root) {
     if (root.host.localName !== 'amp-lyrics-display-static') return;
+    updateStaticOffset(root);
+    if (!root.__amlpResize && window.ResizeObserver) {
+      root.__amlpResize = new ResizeObserver(() => updateStaticOffset(root));
+      root.__amlpResize.observe(root.host);
+    }
     const data = root.host.lyrics;
     const lines = data && Array.isArray(data.verses) ? data.verses.flatMap((v) => v.lines || []) : [];
     let next = 0;
@@ -1279,7 +1316,11 @@ amp-lyrics-display-synced-line {
   //   Stencil 이 다시 그려도 지워지지 않도록 글자는 건드리지 않고 host 속성 + CSS 로 덮는다.
   // ---------------------------------------------------------------------------
   const LOADING_ATTR = 'data-amlp-loading';
-  const loadingCss = () => `
+  /** amp-lyrics 자체 shadow root 에 넣는 CSS: 발음 생성 중 문구 + 전체 가사 바깥 스크롤 막기 */
+  const hostCss = () => `
+.lyrics__lyrics:has(> amp-lyrics-display-static) {
+  overflow: hidden !important;
+}
 :host([${LOADING_ATTR}]) .lyrics__loading {
   font-size: 0 !important;
 }
@@ -1301,7 +1342,7 @@ amp-lyrics-display-synced-line {
     // 저장된 사전을 확인하는 짧은 동안은 Apple 문구를 그대로 둔다 (문구가 두 번 바뀌지 않도록)
     const status = !lyricsJobs || dictPhase === 'check' ? null : dictPhase === 'download' ? 'dict' : 'convert';
     for (const host of document.querySelectorAll(LYRICS_TAG)) {
-      if (host.shadowRoot) ensureStyle(host.shadowRoot, loadingCss());
+      if (host.shadowRoot) ensureStyle(host.shadowRoot, hostCss());
       if (status) {
         if (host.getAttribute(LOADING_ATTR) !== status) host.setAttribute(LOADING_ATTR, status);
       } else if (host.hasAttribute(LOADING_ATTR)) {
@@ -1322,7 +1363,13 @@ amp-lyrics-display-synced-line {
     const origAttachShadow = Element.prototype.attachShadow;
     Element.prototype.attachShadow = function (init) {
       const root = origAttachShadow.call(this, init);
-      if (LINE_CONTAINER_TAGS.has(this.localName)) {
+      if (this.localName === LYRICS_TAG) {
+        try {
+          ensureStyle(root, hostCss());
+        } catch (e) {
+          warn('style inject failed', e);
+        }
+      } else if (LINE_CONTAINER_TAGS.has(this.localName)) {
         try {
           ensureStyle(root);
           observeContainer(root);
@@ -1354,7 +1401,9 @@ amp-lyrics-display-synced-line {
 
   function scan() {
     for (const host of document.querySelectorAll(LYRICS_TAG)) {
-      if (host.shadowRoot) walk(host.shadowRoot);
+      if (!host.shadowRoot) continue;
+      ensureStyle(host.shadowRoot, hostCss());
+      walk(host.shadowRoot);
     }
     if (lyricsJobs) updateLoading(); // 기다리는 동안 새로 생긴 가사 창에도 문구를 붙인다
   }
@@ -1971,11 +2020,13 @@ amp-lyrics-display-synced-line {
    *   loadingState 와 상관없이 그 가사를 그린다. 그래서 싱크 없는 곡에서 곡이 바뀌면
    *   로딩 화면 없이 이전 가사가 남고, 다음 곡의 가사 데이터가 비었거나 catalog id 가 없으면
    *   fetchedTtml 이 지워지지 않아 이전 가사가 계속 머문다.
-   *   → 가사를 다 불러온 상태(loadingState 3)가 아니면 fetchedTtml 을 없는 셈 치고 그린다.
+   *   → 불러오는 중(loadingState 2)이거나 가사 데이터가 없으면 fetchedTtml 을 없는 셈 치고 그린다.
+   *     (곡이 바뀌는 사이 '재생 곡 없음' 순간에는 Apple 이 loadingState 1 로 이전 가사를 그대로 둔다.
+   *      이때 fetchedTtml 을 감추면 발음 옵션 없이 그리는 경로로 빠져 원문만 번쩍이므로 그대로 둔다.)
    *   컴포넌트 클래스는 Stencil 이 불러오는 모듈과 같은 주소로 import 해서 얻는다
    *   (모듈은 주소마다 한 번만 실행되므로 이미 쓰이는 클래스와 같다).
    */
-  const LOADED_STATE = 3;
+  const LOADING_STATE = 2;
   let lyricsComponentPatch = null;
   function patchLyricsComponent() {
     if (lyricsComponentPatch) return lyricsComponentPatch;
@@ -1995,10 +2046,13 @@ amp-lyrics-display-synced-line {
       );
       const proto = Cmp && Cmp.prototype;
       if (!proto) throw new Error('amp-lyrics component not found');
-      if (proto.__amlpPatched) return;
-      const orig = proto.renderInnerComponent;
+      if (proto.__amlpPatched === VERSION) return;
+      // 원래 함수를 남겨 두어 다른 버전이 다시 감싸도 겹치지 않게 한다
+      const orig = proto.__amlpOrigRender || proto.renderInnerComponent;
+      proto.__amlpOrigRender = orig;
       proto.renderInnerComponent = function () {
-        if (this.loadingState === LOADED_STATE || this.ttml || this.fetchedTtml === undefined) return orig.call(this);
+        const stale = this.loadingState === LOADING_STATE || this.lyrics === undefined;
+        if (!stale || this.ttml || this.fetchedTtml === undefined) return orig.call(this);
         const saved = this.fetchedTtml;
         this.fetchedTtml = undefined; // 상태 값이 아니라 다시 그리기를 부르지 않는다
         try {
@@ -2007,7 +2061,7 @@ amp-lyrics-display-synced-line {
           this.fetchedTtml = saved;
         }
       };
-      proto.__amlpPatched = true;
+      proto.__amlpPatched = VERSION;
       log('amp-lyrics render patched');
     })().catch((e) => {
       warn('amp-lyrics patch failed', e);
@@ -2269,7 +2323,7 @@ amp-lyrics-display-synced-line {
 
   const DICT_FILE = 'unidic-lite-2.1.2.amld.gz';
   const CONFIG = {
-    version: '0.6.6',
+    version: '0.6.7',
     dictFile: DICT_FILE,
     // manifest.txt(JSON) + base64 조각들 (scripts/build-dict.mjs 가 만든다)
     dictBase: 'https://raw.githubusercontent.com/chiro0318/apple-music-extension/main/dict/unidic-lite-2.1.2/',
