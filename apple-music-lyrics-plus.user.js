@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Apple Music Lyrics Plus
 // @namespace    https://music.apple.com/
-// @version      0.7.0
+// @version      0.7.1
 // @description  Apple Music 웹 가사를 보기 좋게: '발음을 크게', 블러 없애기, 한글 발음이 없는 곡에 로마자 발음 대체 + 한글 변환, 발음이 아예 없는 일본어 곡은 형태소 분석으로 자동 생성
 // @match        https://music.apple.com/*
 // @match        https://beta.music.apple.com/*
@@ -120,9 +120,11 @@ function amlpMain(config) {
   const KEY_NO_BLUR = 'amlp:noBlur';
   const KEY_AUTO_PRON = 'amlp:autoPronunciation';
   const KEY_ARCHIVE = 'amlp:archiveLyrics';
+  const KEY_PRECISE_TIMING = 'amlp:preciseTiming';
 
   const state = {
     archive: readBool(KEY_ARCHIVE, true), // 재생·표시한 일본어 곡의 가사 데이터를 저장 (변환 규칙 검토용)
+    preciseTiming: readBool(KEY_PRECISE_TIMING, true), // 노래방 가사 타이밍 보정 (반올림 전 재생 위치)
     big: readBool(KEY_BIG, false), // 발음을 크게
     pronHangul: readBool(KEY_PRON_HANGUL, true), // 발음 표기: true = 한글, false = 로마자
     noBlur: readBool(KEY_NO_BLUR, false), // 현재 줄이 아닌 가사의 블러 없애기
@@ -2257,6 +2259,7 @@ amp-lyrics-display-synced-line {
       wrapApi(mk.api);
       if (mk.api.v3) wrapApi(mk.api.v3);
       hookArchive(mk);
+      hookPreciseTiming(mk);
     } catch (e) {
       warn('MusicKit hook failed', e);
     }
@@ -2295,6 +2298,156 @@ amp-lyrics-display-synced-line {
    *   (모듈은 주소마다 한 번만 실행되므로 이미 쓰이는 클래스와 같다).
    */
   const LOADING_STATE = 2;
+
+  // ---------------------------------------------------------------------------
+  // 노래방(단어 싱크) 가사 타이밍 보정
+  //   Apple 웹의 지연 원인 (코드로 확인):
+  //   1) 앱에 들어 있는 MusicKit 이 재생 위치를 정수 초로 반올림한다 (calculateTime = Math.round).
+  //      가사가 받는 playbackTimeDidChange 의 시간도 반올림 값이라 줄이 최대 ±0.5초 어긋나게 바뀐다.
+  //   2) 그 이벤트는 audio 의 timeupdate 라 약 250ms 마다 온다.
+  //   3) 줄이 '현재 줄'이 되는 순간 그 줄의 단어 애니메이션을 0초부터 시작한다 (늦게 알아챈 만큼 밀린다).
+  //   보정:
+  //   - 재생 위치는 반올림 전 값(플레이어의 _currentTime = audio.currentTime - 오프셋)을 쓴다.
+  //   - 시간 이벤트마다 그 값으로 덮어쓰고, 다음 줄 시작 시각에 타이머로 한 번 더 넣어 제때 줄을 바꾼다.
+  //   - 줄이 현재 줄이 되면 단어 애니메이션을 실제 재생 위치로 옮긴다 (Apple TimeGroup 의 time()).
+  //   반올림 전 값을 못 읽으면 아무것도 바꾸지 않는다 (Apple 동작 그대로).
+  //   콘솔: amLyricsPlus.setPreciseTiming(false) 로 끌 수 있다.
+  // ---------------------------------------------------------------------------
+  const liveLyrics = new Set(); // 그려진 amp-lyrics 컴포넌트 인스턴스
+  const lineBeginsCache = new WeakMap();
+  const SWITCH_LOOKAHEAD_MS = 600; // 이보다 먼 줄 전환은 다음 시간 이벤트(≤250ms)에서 다시 잡는다
+  // Apple 가사 컨테이너는 '재생 위치 + 250ms' 로 현재 줄을 고른다 (줄이 시작 250ms 전에 미리 커진다).
+  // 줄 전환 타이머도 그 시각에 맞추고, 단어 애니메이션만 실제 첫 단어 시작에 맞춘다.
+  const APPLE_LINE_LEAD_MS = 250;
+
+  /** 반올림하지 않은 재생 위치(초). 재생 중이 아니거나 읽을 수 없으면 null. */
+  function preciseTime() {
+    const mk = PAGE.MusicKit && PAGE.MusicKit.getInstance && PAGE.MusicKit.getInstance();
+    if (!mk || !mk.isPlaying) return null;
+    let t;
+    try {
+      const player = mk.services && mk.services.mediaItemPlayback && mk.services.mediaItemPlayback._currentPlayer;
+      t = player && player._currentTime;
+    } catch {
+      return null;
+    }
+    if (typeof t !== 'number' || !isFinite(t) || t < 0) return null;
+    // 다른 시계를 잘못 읽은 것이면 쓰지 않는다 (반올림 값과 1초 넘게 다르면)
+    const rounded = mk.currentPlaybackTime;
+    if (typeof rounded === 'number' && Math.abs(rounded - t) > 1) return null;
+    return t;
+  }
+
+  /** 가사 데이터의 줄 시작 시각(ms) 목록, 오름차순 */
+  function lineBegins(data) {
+    if (!data || !Array.isArray(data.verses)) return null;
+    let list = lineBeginsCache.get(data);
+    if (!list) {
+      const all = data.verses.flatMap((v) => (v.lines || []).map((l) => l.begin));
+      list = [...new Set(all.filter((b) => typeof b === 'number' && b > 0))].sort((a, b) => a - b);
+      lineBeginsCache.set(data, list);
+    }
+    return list;
+  }
+
+  /** amp-lyrics 인스턴스에 정확한 재생 위치를 넣고, 다음 줄 시작에 맞춰 한 번 더 넣도록 예약한다. */
+  function syncLyricsTime(inst) {
+    clearTimeout(inst.__amlpLineTimer);
+    if (!state.preciseTiming || inst.isStaticLyrics) return;
+    const t = preciseTime();
+    if (t === null) return;
+    inst.currentPlaybackTime = t; // 상태 값이라 다시 그리기가 예약된다 (Apple 핸들러와 같은 방식)
+    const begins = lineBegins(inst.lyrics && inst.lyrics.data);
+    if (!begins) return;
+    const now = t * 1000 + APPLE_LINE_LEAD_MS; // Apple 이 줄을 고르는 시각
+    const next = begins.find((b) => b > now);
+    if (next === undefined || next - now > SWITCH_LOOKAHEAD_MS) return;
+    inst.__amlpLineTimer = setTimeout(() => syncLyricsTime(inst), next - now + 1);
+  }
+
+  /** 시간·재생 상태 이벤트마다 떠 있는 가사 전부에 정확한 시간을 넣는다. */
+  function syncAllLyricsTime() {
+    for (const inst of liveLyrics) {
+      let el = null;
+      try {
+        el = inst.el;
+      } catch {
+        /* 사라진 인스턴스 */
+      }
+      if (!el || !el.isConnected) {
+        clearTimeout(inst.__amlpLineTimer);
+        liveLyrics.delete(inst);
+        continue;
+      }
+      syncLyricsTime(inst);
+    }
+  }
+
+  function hookPreciseTiming(mk) {
+    if (mk.__amlpTimingHooked || !PAGE.MusicKit.Events) return;
+    mk.__amlpTimingHooked = true;
+    mk.addEventListener(PAGE.MusicKit.Events.playbackTimeDidChange, syncAllLyricsTime);
+    mk.addEventListener(PAGE.MusicKit.Events.playbackStateDidChange, syncAllLyricsTime);
+  }
+
+  /**
+   * 현재 줄이 된 가사 줄의 단어 애니메이션을 실제 재생 위치에 맞춘다.
+   *   Apple 애니메이션은 현재 줄이 되는 순간 0초(= 첫 단어 시작)부터 돈다.
+   *   - 늦게 현재 줄이 됐으면 지난 시간만큼 앞으로 옮긴다.
+   *   - 미리(줄 전환 앞당김 250ms) 현재 줄이 됐으면 0초에 멈춰 두었다가 첫 단어 시작에 출발시킨다.
+   */
+  function seekLineAnimations(line, from) {
+    const t = preciseTime();
+    if (t === null) return;
+    const words = line.words;
+    const base = words && words[0] && words[0].begin; // Apple 이 data-delay 를 재는 기준 (첫 단어 시작)
+    if (typeof base !== 'number') return;
+    const elapsed = t - base / 1000;
+    const end = typeof line.end === 'number' && line.end > base ? line.end : base;
+    if (elapsed > (end - base) / 1000 + 1 || elapsed < -1) return; // 엉뚱한 시계면 건드리지 않는다
+    for (const anim of (line.lyricsAnimations || []).slice(from)) {
+      const tl = anim && anim.tl;
+      if (!tl || typeof tl.time !== 'function') continue;
+      try {
+        if (elapsed >= 0.01) {
+          tl.time(elapsed);
+        } else if (elapsed <= -0.01 && typeof tl.pause === 'function' && typeof tl.play === 'function') {
+          tl.pause(0);
+          setTimeout(() => {
+            // 그 사이 줄이 바뀌었으면 (애니메이션이 정리됐으면) 다시 돌리지 않는다
+            if (!line.isCurrent || !(line.lyricsAnimations || []).includes(anim)) return;
+            try {
+              const now = preciseTime();
+              tl.play(now === null ? 0 : Math.max(0, now - base / 1000));
+            } catch {
+              /* 그 사이 줄이 바뀌어 애니메이션이 없어졌다 */
+            }
+          }, -elapsed * 1000);
+        }
+      } catch (e) {
+        warn('lyrics animation seek failed', e);
+      }
+    }
+  }
+
+  function setPreciseTiming(value) {
+    state.preciseTiming = !!value;
+    writeBool(KEY_PRECISE_TIMING, state.preciseTiming);
+    if (!state.preciseTiming) for (const inst of liveLyrics) clearTimeout(inst.__amlpLineTimer);
+    log('precise lyrics timing:', state.preciseTiming);
+  }
+
+  /** musickit-components 의 컴포넌트 모듈을 Stencil 로더와 같은 주소로 불러와 클래스를 찾는다. */
+  async function importComponent(esmSrc, loaderText, tag, test) {
+    const re = new RegExp(`\\["(p-[0-9a-f]+)",\\[\\[\\d+,"${tag}",`);
+    const m = re.exec(loaderText);
+    if (!m) throw new Error(`${tag} bundle not found`);
+    const mod = await import(new URL(`./${m[1]}.entry.js`, esmSrc).href);
+    const Cmp = Object.values(mod).find((c) => c && c.prototype && test(c.prototype));
+    if (!Cmp) throw new Error(`${tag} component not found`);
+    return Cmp.prototype;
+  }
+
   let lyricsComponentPatch = null;
   function patchLyricsComponent() {
     if (lyricsComponentPatch) return lyricsComponentPatch;
@@ -2302,23 +2455,49 @@ amp-lyrics-display-synced-line {
       const esm = document.querySelector('script[src*="musickit-components.esm.js"]');
       if (!esm) throw new Error('musickit-components loader not found');
       const text = await (await fetch(esm.src)).text();
-      const m = /\["(p-[0-9a-f]+)",\[\[\d+,"amp-lyrics",/.exec(text);
-      if (!m) throw new Error('amp-lyrics bundle not found');
-      const mod = await import(new URL(`./${m[1]}.entry.js`, esm.src).href);
-      const Cmp = Object.values(mod).find(
-        (c) =>
-          c &&
-          c.prototype &&
-          typeof c.prototype.renderInnerComponent === 'function' &&
-          typeof c.prototype.loadSongLyrics === 'function',
+      const proto = await importComponent(
+        esm.src,
+        text,
+        'amp-lyrics',
+        (p) => typeof p.renderInnerComponent === 'function' && typeof p.loadSongLyrics === 'function',
       );
-      const proto = Cmp && Cmp.prototype;
-      if (!proto) throw new Error('amp-lyrics component not found');
+      // 가사 줄 컴포넌트 (단어 애니메이션) — 못 찾아도 나머지 고침은 한다
+      const lineProto = await importComponent(
+        esm.src,
+        text,
+        'amp-lyrics-display-synced-line',
+        (p) => typeof p.manageAnimations === 'function',
+      ).catch((e) => {
+        warn('synced line component not found', e);
+        return null;
+      });
+      if (lineProto && lineProto.__amlpPatched !== VERSION) {
+        const origManage = lineProto.__amlpOrigManage || lineProto.manageAnimations;
+        lineProto.__amlpOrigManage = origManage;
+        // Stencil 은 isCurrent 감시 함수를 이름으로 부르므로 이미 있는 줄에도 적용된다
+        lineProto.manageAnimations = function (isCurrent) {
+          const before = Array.isArray(this.lyricsAnimations) ? this.lyricsAnimations.length : 0;
+          const result = origManage.apply(this, arguments);
+          if (state.preciseTiming && isCurrent && this.isCurrent) seekLineAnimations(this, before);
+          return result;
+        };
+        lineProto.__amlpPatched = VERSION;
+      }
       if (proto.__amlpPatched === VERSION) return;
       // 원래 함수를 남겨 두어 다른 버전이 다시 감싸도 겹치지 않게 한다
       const orig = proto.__amlpOrigRender || proto.renderInnerComponent;
       proto.__amlpOrigRender = orig;
+      // 시간 이벤트 처리: Apple 이 반올림 시간을 넣은 뒤 바로 정확한 시간으로 덮는다
+      const origTime = proto.__amlpOrigTime || proto.onPlaybackTimeChange;
+      proto.__amlpOrigTime = origTime;
+      proto.onPlaybackTimeChange = function () {
+        const result = origTime.apply(this, arguments);
+        liveLyrics.add(this);
+        syncLyricsTime(this);
+        return result;
+      };
       proto.renderInnerComponent = function () {
+        liveLyrics.add(this); // 패치 전에 만들어진 가사도 시간 보정 대상에 넣는다
         const stale = this.loadingState === LOADING_STATE || this.lyrics === undefined;
         if (!stale || this.ttml || this.fetchedTtml === undefined) return orig.call(this);
         const saved = this.fetchedTtml;
@@ -2330,7 +2509,7 @@ amp-lyrics-display-synced-line {
         }
       };
       proto.__amlpPatched = VERSION;
-      log('amp-lyrics render patched');
+      log(`amp-lyrics patched (render, timing${lineProto ? ', word animation' : ''})`);
     })().catch((e) => {
       warn('amp-lyrics patch failed', e);
       // 로더가 아직 없었을 수 있으니 몇 번만 다시 해 본다
@@ -2557,6 +2736,12 @@ amp-lyrics-display-synced-line {
     },
     setArchive,
     exportLyrics,
+    // 노래방 가사 타이밍 보정
+    get preciseTiming() {
+      return state.preciseTiming;
+    },
+    setPreciseTiming,
+    preciseTime,
     archivedCount: () => archiveDb('readonly', (s) => s.count()),
     archive: (catalogId) => archiveSong(String(catalogId), null, { force: true }) || Promise.resolve(false),
     // 저장한 곡 전부를 지금 버전의 규칙으로 다시 변환 (규칙을 고친 뒤 비교할 때)
@@ -2607,7 +2792,7 @@ amp-lyrics-display-synced-line {
 
   const DICT_FILE = 'unidic-lite-2.1.2.amld.gz';
   const CONFIG = {
-    version: '0.7.0',
+    version: '0.7.1',
     dictFile: DICT_FILE,
     // manifest.txt(JSON) + base64 조각들 (scripts/build-dict.mjs 가 만든다)
     dictBase: 'https://raw.githubusercontent.com/chiro0318/apple-music-extension/main/dict/unidic-lite-2.1.2/',
